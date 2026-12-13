@@ -1,0 +1,95 @@
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSlider, QVBoxLayout, QWidget
+
+from core.models import Track
+
+class MixerWidget(QScrollArea):
+    """Компактный микшер дорожек с мгновенным Mute / Solo / Громкостью."""
+
+    channelChanged = Signal(int, float, bool, bool)  # track_idx, volume, muted, solo
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setWidgetResizable(True)
+        self.setFixedHeight(78)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+
+        self._container = QWidget()
+        self._layout = QHBoxLayout(self._container)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._layout.setSpacing(8)
+        self._layout.addStretch(1)
+        self.setWidget(self._container)
+
+        self._solo_idx: int | None = None
+        self._solo_btns: dict[int, QPushButton] = {}
+
+    def set_tracks(self, tracks: list[Track]) -> None:
+        while self._layout.count() > 1:
+            item = self._layout.takeAt(0)
+            if item.widget():
+                item.widget().deleteLater()
+        self._solo_idx = None
+        self._solo_btns.clear()
+
+        for tr in tracks:
+            card = QFrame()
+            card.setProperty("class", "DockCard")
+            card.setFixedWidth(185)
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(8, 5, 8, 5)
+            cl.setSpacing(4)
+
+            top = QHBoxLayout()
+            top.setSpacing(4)
+            name = tr.name if len(tr.name) <= 14 else (tr.name[:12] + "…")
+            lbl = QLabel(f"{tr.index + 1}. {name}")
+            lbl.setStyleSheet("font-size: 12px; font-weight: bold;")
+            top.addWidget(lbl, 1)
+
+            btn_m = QPushButton("M")
+            btn_m.setCheckable(True)
+            btn_m.setChecked(tr.is_muted)
+            btn_m.setFixedSize(24, 22)
+            btn_m.setFocusPolicy(Qt.NoFocus)
+            btn_m.setStyleSheet("QPushButton:checked { background-color: #dc2626; border-color: #ef4444; }")
+
+            btn_s = QPushButton("S")
+            btn_s.setCheckable(True)
+            btn_s.setFixedSize(24, 22)
+            btn_s.setFocusPolicy(Qt.NoFocus)
+            btn_s.setStyleSheet("QPushButton:checked { background-color: #d97706; border-color: #f59e0b; }")
+            self._solo_btns[tr.index] = btn_s
+
+            top.addWidget(btn_m)
+            top.addWidget(btn_s)
+            cl.addLayout(top)
+
+            sld = QSlider(Qt.Horizontal)
+            sld.setRange(0, 120)
+            sld.setValue(int(round(tr.volume * 100)))
+            sld.setFocusPolicy(Qt.NoFocus)
+            cl.addWidget(sld)
+
+            idx = tr.index
+            btn_m.toggled.connect(lambda _c, i=idx, s=sld, m=btn_m, sb=btn_s: self._emit(i, s, m, sb))
+            btn_s.toggled.connect(lambda c, i=idx, s=sld, m=btn_m, sb=btn_s: self._on_solo(c, i, s, m, sb))
+            sld.valueChanged.connect(lambda _v, i=idx, s=sld, m=btn_m, sb=btn_s: self._emit(i, s, m, sb))
+
+            self._layout.insertWidget(self._layout.count() - 1, card)
+
+    def _on_solo(self, checked: bool, idx: int, sld: QSlider, btn_m: QPushButton, btn_s: QPushButton) -> None:
+        if checked:
+            for other_i, other_btn in self._solo_btns.items():
+                if other_i != idx and other_btn.isChecked():
+                    other_btn.blockSignals(True)
+                    other_btn.setChecked(False)
+                    other_btn.blockSignals(False)
+        self._emit(idx, sld, btn_m, btn_s)
+
+    def _emit(self, idx: int, sld: QSlider, btn_m: QPushButton, btn_s: QPushButton) -> None:
+        self.channelChanged.emit(idx, sld.value() / 100.0, btn_m.isChecked(), btn_s.isChecked())

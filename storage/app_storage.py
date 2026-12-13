@@ -1,0 +1,114 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from dataclasses import asdict
+from datetime import datetime, timezone
+
+from core.models import PracticeSession
+
+class AppStorage:
+    """Слой хранения (storage/): настройки аудио, слот user_bank.sf2 (Р-9) и лог сессий (Р-10)."""
+
+    def __init__(self, storage_dir: str) -> None:
+        self.storage_dir = os.path.abspath(storage_dir)
+        os.makedirs(self.storage_dir, exist_ok=True)
+        self.settings_path = os.path.join(self.storage_dir, "settings.json")
+        self.user_bank_path = os.path.join(self.storage_dir, "user_bank.sf2")
+        self.sessions_dir = os.path.join(self.storage_dir, "sessions")
+        os.makedirs(self.sessions_dir, exist_ok=True)
+
+        # Р-9: подтверждение пользователя хранится ТОЛЬКО в памяти текущей сессии, не на диске
+        self.user_bank_confirmed_in_session: bool = False
+
+    def load_audio_settings(self) -> dict:
+        default_cfg = {
+            "device_name": "",
+            "hostapi": "Windows WASAPI",
+            "sample_rate": 48000,
+            "blocksize": 256,
+        }
+        if not os.path.isfile(self.settings_path):
+            return default_cfg
+        try:
+            with open(self.settings_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            audio = data.get("audio", {})
+            default_cfg.update(audio)
+        except Exception:
+            pass
+        return default_cfg
+
+    def save_audio_settings(self, device_name: str, hostapi: str, sample_rate: int, blocksize: int) -> None:
+        data = {}
+        if os.path.isfile(self.settings_path):
+            try:
+                with open(self.settings_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+        data["audio"] = {
+            "device_name": str(device_name),
+            "hostapi": str(hostapi),
+            "sample_rate": int(sample_rate),
+            "blocksize": int(blocksize),
+        }
+        with open(self.settings_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    def get_active_user_bank(self) -> str | None:
+        if os.path.isfile(self.user_bank_path) and os.path.getsize(self.user_bank_path) > 4096:
+            return self.user_bank_path
+        return None
+
+    def install_user_bank(self, source_sf2_path: str) -> str:
+        """Копирует внешний .sf2 в единственный слот storage/user_bank.sf2 без чтения метаданных (Р-9)."""
+        if not os.path.isfile(source_sf2_path):
+            raise FileNotFoundError("Выбранный файл банка не найден.")
+        shutil.copyfile(source_sf2_path, self.user_bank_path)
+        self.user_bank_confirmed_in_session = True
+        return self.user_bank_path
+    
+    def get_default_tabs_dir(self) -> str:
+        cfg_file = os.path.join(self.storage_dir, "tabs_dir.json")
+        if os.path.isfile(cfg_file):
+            try:
+                with open(cfg_file, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                saved = os.path.normpath(str(data.get("tabs_dir", "")).strip())
+                if saved and os.path.isdir(saved):
+                    return saved
+            except (OSError, ValueError):
+                pass
+        default_dir = os.path.join(os.path.dirname(self.storage_dir), "tabs")
+        os.makedirs(default_dir, exist_ok=True)
+        return default_dir
+
+    def set_default_tabs_dir(self, folder_path: str) -> None:
+        if not folder_path:
+            return
+        norm = os.path.normpath(os.path.abspath(folder_path))
+        if not os.path.isdir(norm):
+            return
+        os.makedirs(self.storage_dir, exist_ok=True)
+        cfg_file = os.path.join(self.storage_dir, "tabs_dir.json")
+        with open(cfg_file, "w", encoding="utf-8") as f:
+            json.dump({"tabs_dir": norm}, f, ensure_ascii=False, indent=2)
+
+    def save_practice_session(self, session: PracticeSession) -> str | None:
+        """Сохраняет статистику занятия и stumble_marks (Р-10) в storage/sessions/."""
+        if session.loops_run == 0 and not session.stumble_marks:
+            return None
+
+        stamp = datetime.now(timezone.utc).astimezone().strftime("%Y%m%d_%H%M%S")
+        out_path = os.path.join(self.sessions_dir, f"session_{stamp}.json")
+        payload = {
+            "started_at": session.started_at.isoformat(),
+            "saved_at": datetime.now(timezone.utc).astimezone().isoformat(),
+            "song_ref": session.song_ref,
+            "loops_run": session.loops_run,
+            "stumble_marks": [asdict(m) for m in session.stumble_marks],
+        }
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        return out_path

@@ -1,0 +1,24 @@
+Remove-Item -Recurse -Force .git
+@"
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.spec
+build/
+dist/
+.vscode/
+.idea/
+storage/*.json
+storage/*.sf2
+storage/exercises/
+storage/sessions/
+*.sf2
+*.gp
+*.gp3
+*.gp4
+*.gp5
+*.gpx
+*.gsp
+tabs/
+"@ | Set-Content -Encoding UTF8 .gitignore
