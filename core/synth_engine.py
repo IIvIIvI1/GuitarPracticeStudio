@@ -186,7 +186,11 @@ def _render_tsf_region(
         try:
             synth.program_select(ch, sfid, bank, prog)
         except Exception:
-            synth.program_select(ch, sfid, 0, prog)
+            try:
+                synth.program_select(ch, sfid, 0, 0)
+            except Exception:
+                pass
+
 
         tr_vol = 1.0 if ignore_track_gain else float(track.volume)
         synth.control_change(ch, 7, max(0, min(127, int(tr_vol * 115))))

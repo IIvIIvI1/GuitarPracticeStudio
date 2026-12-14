@@ -62,13 +62,15 @@ class AppStorage:
         return None
 
     def install_user_bank(self, source_sf2_path: str) -> str:
-        """Копирует внешний .sf2 в единственный слот storage/user_bank.sf2 без чтения метаданных (Р-9)."""
-        if not os.path.isfile(source_sf2_path):
-            raise FileNotFoundError("Выбранный файл банка не найден.")
-        shutil.copyfile(source_sf2_path, self.user_bank_path)
-        self.user_bank_confirmed_in_session = True
+        src = os.path.abspath(source_sf2_path)
+        dst = os.path.abspath(self.user_bank_path)
+        if not os.path.isfile(src):
+            raise FileNotFoundError(f"Файл SoundFont не найден: {source_sf2_path}")
+        os.makedirs(self.storage_dir, exist_ok=True)
+        if src.lower() != dst.lower():
+            shutil.copyfile(src, dst)
         return self.user_bank_path
-    
+
     def get_default_tabs_dir(self) -> str:
         cfg_file = os.path.join(self.storage_dir, "tabs_dir.json")
         if os.path.isfile(cfg_file):
