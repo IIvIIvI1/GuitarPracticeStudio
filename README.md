@@ -27,7 +27,7 @@ A desktop guitar practice trainer built with Python (PySide6 + WASAPI + TinySoun
 
 ## ☕ Support the Project
 
-👉 **[Support on DonationPay](https://donatepay.ru)**
+👉 **[Support on DonationPay](https://donatepay.ru/don/1547978)**
 
 ## ⚖️ License
 
@@ -53,7 +53,7 @@ Licensed under the **GNU Affero General Public License v3.0 (GNU AGPL-3.0)**. Al
    * Клонируйте репозиторий, установите зависимости через `pip install -r requirements.txt` и запустите `python main.py`.
 
 ### ☕ Поддержать проект
-* Страница автора на **DonationPay**: добавьте сюда вашу ссылку из старого README.
+* Страница автора на **https://donatepay.ru/don/1547978**: добавьте сюда вашу ссылку из старого README.
 
 ### ⚖️ Лицензия
 Проект открыт под лицензией **GNU AGPL-3.0**. Подробности — в файле `LICENSE`.
