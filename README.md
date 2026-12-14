@@ -1,47 +1,59 @@
 # 🎸 Guitar Practice Studio
 
-Настольный гитарный тренажёр на Python для ежедневной отработки сложных партий из табулатур Guitar Pro (`.gp3`, `.gp4`, `.gp5`, `.gpx`, `.gp`) и встроенных технических этюдов.
+**Language:** English | [Русский](#-guitar-practice-studio-русская-версия)
 
-## ✨ Основные возможности
+A desktop guitar practice trainer built with Python (PySide6 + WASAPI + TinySoundFont) for daily rehearsal of Guitar Pro tablatures (`.gp3`, `.gp4`, `.gp5`, `.gpx`, `.gp`) and built-in technical etudes.
 
-* **Синхронная дорожка табов + интерактивный гриф:** плавная 60 FPS прокрутка партитуры с подсветкой текущих и предстоящих позиций, бендов, слайдов и легато.
-* **Сохранение высоты тона при замедлении (WSOLA Time-Stretch):** изменение темпа (`½`, `-5 / +5 BPM`, `Ориг.`) без понижения строя гитары.
-* **Умная петля `A–B` и осознанный разгон:**
-  * Подвод `+1 такт` перед петлёй и отсчёт барабанных палочек строго в темпе и размере такта (`3/4`, `4/4`, `6/8`).
-  * Повышение скорости на `+5 BPM` только после двух подтверждённых чистых проходов (`✓ Чисто 2/2`), счётчик попыток и ручные закладки трудных мест (`M`).
-* **Режим «Послушать → Сыграть»:** автоматическое чередование проходов (1-й круг — партия 100%, 2-й круг — тихий ориентир 30% или минус).
-* **Режим «За гитарой» (`G`):** трансформация интерфейса для игры с инструментом (максимальный обзор табов, фокус грифа только на звучащих нотах, защита `Esc` от случайного сброса петли).
-* **Система упражнений (`.gsp`):** сохранение отдельных фраз со своим рабочим темпом и заметками, мгновенный возврат к последней тренировке по кнопке `▶ Продолжить`.
-* **Встроенная библиотека разминок и этюдов:** хроматика `1–2–3–4`, «Паук» `1–3–2–4`, все 5 боксов пентатоники, блюзовый лад с `♭5` и классические этюды без внешних файлов.
+## ✨ Key Features
 
-## 🚀 Установка и запуск
+* **60 FPS Scrolling Tabs + Interactive Fretboard:** Smooth real-time playback with highlights for current and upcoming positions, bends, slides, and legato.
+* **Pitch-Preserving Slowdown (WSOLA Time-Stretch):** Change playback speed (`½`, `-5 / +5 BPM`, `Orig.`) without lowering guitar pitch.
+* **Smart `A–B` Loop & Deliberate Tempo Ramp:**
+  * `+1 bar` lead-in before the loop and drumstick count-in matched to the exact time signature (`3/4`, `4/4`, `6/8`).
+  * Automatic `+5 BPM` tempo increase only after two confirmed clean passes (`✓ Clean 2/2`), plus retry counter and manual hard-spot bookmarks (`M`).
+* **Listen → Play Mode:** Alternates passes automatically (Pass 1 — full 100% part, Pass 2 — quiet 30% guide or backing track).
+* **Guitar Mode (`G`):** Distraction-free stage layout maximizing tab visibility, showing only active notes on the fretboard, and protecting `Esc` from accidentally clearing your loop.
+* **Exercise System (`.gsp`) & Bilingual UI (`EN / RU`):** Save phrases with custom tempo and notes, resume in one click, and switch interface language on the fly.
+* **Built-in Warmups & Etudes:** Chromatic `1–2–3–4`, Spider walk, all 5 pentatonic boxes, blues scale with `♭5`, and classical etudes ready out of the box.
 
-1. Клонируйте репозиторий и перейдите в папку проекта:
-   ```bash
-   git clone https://github.com<ВАШ_ЛОГИН>/GuitarPracticeStudio.git
-   cd GuitarPracticeStudio
-   ```
-2. Создайте виртуальное окружение и установите зависимости:
-   ```bash
-   python -m venv .venv
-   .venv\Scripts\activate
-   pip install -r requirements.txt
-   ```
-3. Запустите приложение:
-   ```bash
-   python main.py
-   ```
-*(Опционально: для студийного звучания инструментов подключите любой `.sf2` SoundFont-банк в окне **«⚙️ Звук»**).*
+## 🚀 Quick Start
 
-## ☕ Поддержать проект
+1. **Windows Executable (No Python required):** Download `GuitarPracticeStudio.exe` from the [Releases](https://github.com) page and double-click to run.
+2. **From Source:**
+   * Clone repository: `git clone https://github.com`
+   * Install dependencies: `pip install -r requirements.txt`
+   * Run: `python main.py`
+   * *(Optional)* Load any `.sf2` SoundFont bank via **⚙️ Audio** for studio instrument tone.
 
-Если **Guitar Practice Studio** помогает вам в разборе партий и ежедневных тренировках, поддержать развитие проекта можно через DonationPay:
-👉 **[Поддержать на DonationPay](https://donatepay.ru/don/1547978)**
+## ☕ Support the Project
 
-## ⚖️ Лицензия (Strong Copyleft)
+👉 **[Support on DonationPay](https://donatepay.ru)**
 
-Проект распространяется под лицензией **GNU Affero General Public License v3.0 (GNU AGPL-3.0)**.
-Любое распространение, модификация или использование исходного кода (включая сетевое/серверное развёртывание) допускается только при условии сохранения открытого исходного кода всех производных работ под той же лицензией **AGPL-3.0**. Подробности — в файле [LICENSE](LICENSE).
+## ⚖️ License
 
-Copyright (C) 2026 Dmitriy Makarenko / IIvIIvII1
-Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0).
+Licensed under the **GNU Affero General Public License v3.0 (GNU AGPL-3.0)**. All derivative works and network deployments must remain open-source under AGPL-3.0. See [LICENSE](LICENSE).
+
+---
+
+## 🇷🇺 Русская версия
+
+Настольный гитарный тренажёр на Python для разбора табулатур Guitar Pro и ежедневной практики.
+
+### ✨ Основные возможности
+* **Дорожка табов + гриф:** плавная прокрутка в 60 FPS с подсветкой нот и приёмов игры.
+* **Замедление без потери строя:** изменение темпа (`½`, `-5 / +5 BPM`) с сохранением высоты нот (WSOLA).
+* **Умная петля `A–B`:** подвод `+1 такт`, отсчёт палочек в размере такта (`3/4`, `4/4`, `6/8`) и рост темпа на `+5 BPM` после двух чистых проходов.
+* **Режим «Послушать → Сыграть»:** чередование проходов (1-й круг — 100%, 2-й круг — 30% или минус).
+* **Режим «За гитарой» (`G`) и языки (`RU / EN`):** крупный вид табов, фокус грифа на текущих нотах, защита `Esc` и мгновенное переключение интерфейса.
+* **Упражнения (`.gsp`) и встроенные этюды:** сохранение фраз, кнопка `▶ Продолжить`, хроматика, все 5 боксов пентатоники, блюз и этюды.
+
+### 🚀 Запуск
+1. **Готовый `.exe` (без установки Python):** скачайте архив или `.exe` из раздела **Releases** справа и запустите.
+2. **Из исходного кода:**
+   * Клонируйте репозиторий, установите зависимости через `pip install -r requirements.txt` и запустите `python main.py`.
+
+### ☕ Поддержать проект
+* Страница автора на **DonationPay**: добавьте сюда вашу ссылку из старого README.
+
+### ⚖️ Лицензия
+Проект открыт под лицензией **GNU AGPL-3.0**. Подробности — в файле `LICENSE`.
