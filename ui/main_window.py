@@ -836,23 +836,32 @@ class MainWindow(QMainWindow):
                         self.transport.clear_cache()
 
     def _on_open_donate_dialog(self) -> None:
-        donate_url = "https://donatepay.ru"
+        import webbrowser
+
+        donate_url = "https://donatepay.ru/don/1547978"
         msg = QMessageBox(self)
         msg.setWindowTitle("Support Guitar Practice Studio")
         msg.setIcon(QMessageBox.Information)
+        msg.setTextFormat(Qt.RichText)
+        msg.setTextInteractionFlags(Qt.TextBrowserInteraction)
         msg.setText(
             "<b>Thank you for using Guitar Practice Studio!</b><br><br>"
-            "Open-source under GNU AGPL-3.0. You can support development via <b>DonationPay</b>:"
+            "Open-source under GNU AGPL-3.0. You can support development via <b>DonatePay</b>:<br><br>"
+            f"<a href='{donate_url}'>{donate_url}</a>"
         )
-        msg.setInformativeText(f"<a href='{donate_url}'>{donate_url}</a>")
-        btn_open = msg.addButton("🌐 Open DonationPay", QMessageBox.AcceptRole)
+        btn_open = msg.addButton("🌐 Open DonatePay", QMessageBox.AcceptRole)
         btn_copy = msg.addButton("📋 Copy URL", QMessageBox.ActionRole)
         msg.addButton("Close", QMessageBox.RejectRole)
         msg.exec()
-        if msg.clickedButton() == btn_open:
-            QDesktopServices.openUrl(QUrl(donate_url))
-        elif msg.clickedButton() == btn_copy:
+
+        clicked = msg.clickedButton()
+        if clicked == btn_open:
+            if not webbrowser.open(donate_url):
+                QDesktopServices.openUrl(QUrl(donate_url))
+        elif clicked == btn_copy:
             QApplication.clipboard().setText(donate_url)
+            self.pos_lbl.setText(f"📋 Copied: {donate_url}")
+
     def _on_open_tab(self) -> None:
         start_dir = self.storage.get_default_tabs_dir()
         path, _ = QFileDialog.getOpenFileName(self, tr(self.lang, "open_tab"), start_dir, SUPPORTED_FILTER)
