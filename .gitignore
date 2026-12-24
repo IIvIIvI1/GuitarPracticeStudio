@@ -57,3 +57,10 @@ build/
 *.exe
 *.pkg
 .vscode/
+Add-Content .gitignore @"
+
+# One-off dev scripts (do not commit)
+/check_*.py
+/test_wsola.py
+/test_render_drums.py
+"@

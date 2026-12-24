@@ -58,6 +58,48 @@ class AppStorage:
 
         self.user_bank_confirmed_in_session: bool = False
 
+    def migrate_settings(self) -> tuple[bool, str]:
+        """
+        Миграция settings.json по правилам B5.0:
+        Возвращает (ok, warn_key):
+          ok=False, warn_key="warn.schema_newer"      - версия новее, файл не трогали
+          ok=True,  warn_key="warn.sync_offset_reset" - offset сброшен в 0 (баннер)
+          ok=True,  warn_key=""                       - тихая миграция / нечего делать
+        """
+        if not os.path.isfile(self.settings_path):
+            return True, ""
+
+        try:
+            with open(self.settings_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+
+            version = data.get("schema_version") or 0
+            if version > 1:
+                return False, "warn.schema_newer"
+
+            changed = False
+            warn_key = ""
+
+            if "sync_offset_ms" in data:
+                offset = data["sync_offset_ms"]
+                if not isinstance(offset, (int, float)) or not (-300 <= offset <= 300):
+                    data["sync_offset_ms"] = 0
+                    changed = True
+                    warn_key = "warn.sync_offset_reset"
+
+            if version == 0:
+                data["schema_version"] = 1
+                changed = True
+
+            if changed:
+                with open(self.settings_path, "w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+
+            return True, warn_key
+
+        except Exception:
+            return True, ""
+
     def load_audio_settings(self) -> dict:
         default_cfg = {
             "device_name": "",

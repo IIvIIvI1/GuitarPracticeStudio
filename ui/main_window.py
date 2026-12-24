@@ -420,6 +420,24 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._apply_language()
+
+        # Миграция settings.json (B5.0): schema_version, диапазон sync_offset_ms
+        success, warn_key = self.storage.migrate_settings()
+        if not success or warn_key:
+            fallbacks = {
+                "warn.schema_newer": (
+                    "Файл настроек создан более новой версией приложения. Настройки не изменены.",
+                    "Settings file was created by a newer version of the app. Settings were not changed.",
+                ),
+                "warn.sync_offset_reset": (
+                    "Калибровка задержки была вне диапазона и сброшена в 0.",
+                    "Delay calibration was out of range and has been reset to 0.",
+                ),
+            }
+            ru, en = fallbacks.get(warn_key, (warn_key, warn_key))
+            self.warn_lbl.setText(self._safe_tr(warn_key, ru, en))
+            self.warn_banner.setVisible(True)
+
         self._check_soundfont_status()
         self._load_builtin_demo("chromatic_1234")
         QApplication.instance().installEventFilter(self)
