@@ -1,0 +1,28 @@
+{
+  "C:\\Users\\дажацкдбдк\\Desktop\\ariya\\ariya_-_1100_3.gp4": [
+    {
+      "source_sha256": "5b5588e1aba03da41c55dae83dcfd10d715ec3a22184ca390e7a4d6be7dfd7e9",
+      "track": 0,
+      "measure": 0,
+      "beat": 3,
+      "note": 0,
+      "orig_string": 4,
+      "orig_fret": 7,
+      "new_string": 4,
+      "new_fret": 8,
+      "start_sample": 63529
+    },
+    {
+      "source_sha256": "5b5588e1aba03da41c55dae83dcfd10d715ec3a22184ca390e7a4d6be7dfd7e9",
+      "track": 0,
+      "measure": 0,
+      "beat": 3,
+      "note": 0,
+      "orig_string": 4,
+      "orig_fret": 8,
+      "new_string": 4,
+      "new_fret": 7,
+      "start_sample": 63529
+    }
+  ]
+}

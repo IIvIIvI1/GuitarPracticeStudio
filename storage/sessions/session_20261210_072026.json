@@ -1,0 +1,13 @@
+{
+  "started_at": "2026-12-10T07:19:49.442858+03:00",
+  "saved_at": "2026-12-10T07:20:26.719314+03:00",
+  "song_ref": "ariya_-_ximera_6.gp5",
+  "loops_run": 0,
+  "stumble_marks": [
+    {
+      "sample_pos": 742221,
+      "measure_index": 8,
+      "reason": "early_stop"
+    }
+  ]
+}

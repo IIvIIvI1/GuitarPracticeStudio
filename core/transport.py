@@ -8,10 +8,16 @@ from core.audio_out import AudioOut
 from core.gp_importer import LazySongHandle
 from core.models import LoopRegion, PracticeSession, Song
 from core.synth_engine import SynthEngine, render_metronome_click, render_stick_click
+from core.time_stretch import (
+    MAX_STRETCH_SECONDS,
+    MIN_SAMPLES_FOR_WSOLA,
+    resample_fast,
+    stretch_wsola,
+)
 
 
 class Transport:
-    """Транспорт: мгновенные изменения громкостей/Mute/Solo без фоновых потоков + точный отсчёт под метр."""
+    """Транспорт: мгновенные изменения громкостей + точный отсчёт под метр + WSOLA + синхронизация курсора."""
 
     def __init__(
         self,
@@ -28,7 +34,11 @@ class Transport:
         self.target_track_idx: int = 0
         self.target_gain: float = 1.0
 
-        self.metro_mode: str = "all"  # "all" | "bar1" | "off"
+        # Ручной сдвиг визуального курсора относительно звука (в миллисекундах).
+        # Положительный сдвиг = курсор отстаёт (задерживается). Отрицательный = опережает.
+        self.sync_offset_ms: int = 0
+
+        self.metro_mode: str = "all"
         self.metro_volume: float = 0.70
 
         self._track_buffers_1x: list[np.ndarray] = []
@@ -46,10 +56,20 @@ class Transport:
         self.clean_passes_streak: int = 0
         self.restarts_count: int = 0
 
+        self._stretch_cache: dict[tuple[int, int, int, float], np.ndarray] = {}
+        self._stretch_cache_limit = 24
+        self._is_rebuilding_buffer: bool = False
+        self._rebuild_pending: bool = False
+        self._pending_rebuild_args: tuple | None = None
+        self._last_stretch_engine: str = "none"
+        self._last_stretch_error: str = ""
+
         self.session = PracticeSession(
             started_at=datetime.now(timezone.utc).astimezone(),
             song_ref=song_ref,
         )
+
+    # --- Свойства ---
 
     @property
     def is_playing(self) -> bool:
@@ -62,12 +82,23 @@ class Transport:
         return self._tracks_ready
 
     @property
+    def is_rebuilding_buffer(self) -> bool:
+        return self._is_rebuilding_buffer
+
+    @property
     def metronome_enabled(self) -> bool:
         return self.metro_mode != "off"
 
     @metronome_enabled.setter
     def metronome_enabled(self, val: bool) -> None:
         self.set_metro_settings("all" if val else "off", self.metro_volume)
+
+    # --- Синхронизация курсора ---
+
+    def set_sync_offset_ms(self, ms: int) -> None:
+        self.sync_offset_ms = max(-300, min(300, int(ms)))
+
+    # --- Микшер ---
 
     def _compute_effective_gains(self) -> list[float]:
         gains: list[float] = []
@@ -116,8 +147,9 @@ class Transport:
             self._solo_idx = track_idx
         elif self._solo_idx == track_idx:
             self._solo_idx = None
-        # Мгновенное обновление весов в AudioOut без запуска потоков и без фризов
         self.audio.set_track_gains(self._compute_effective_gains())
+
+    # --- Подготовка дорожек ---
 
     def prepare_tracks_async(self, on_ready=None) -> None:
         self._build_gen += 1
@@ -135,6 +167,8 @@ class Transport:
                 self._track_muted = [bool(tr.is_muted) for tr in song.tracks]
                 self._solo_idx = None
                 self._tracks_ready = True
+                self._stretch_cache.clear()
+                self._rebuild_playback_buffer_async(keep_pos=True, with_preroll=True)
                 if callable(on_ready):
                     on_ready(None)
             except Exception as exc:
@@ -145,7 +179,10 @@ class Transport:
         threading.Thread(target=_worker, daemon=True).start()
 
     def clear_cache(self) -> None:
+        self._stretch_cache.clear()
         self.prepare_tracks_async()
+
+    # --- Пре-ролл ---
 
     @property
     def is_in_preroll(self) -> bool:
@@ -171,6 +208,25 @@ class Transport:
         in_pre, pos, loops = self.audio.get_smooth_playback_state()
         self.session.loops_run = loops
         return self._play_start_sample if in_pre else int(pos)
+
+    @property
+    def visual_sample_pos(self) -> int:
+        base = self.audible_sample_pos
+        try:
+            sr = float(self.audio.sample_rate)
+        except Exception:
+            sr = 48000.0
+        off = int(round(self.sync_offset_ms * sr / 1000.0))
+        val = max(0, base - off)
+        try:
+            total = self.song_handle.get_song().total_samples() if self.song_handle is not None else 0
+            if total > 0:
+                val = min(val, total - 1)
+        except Exception:
+            pass
+        return val
+
+    # --- Метроном ---
 
     def _find_measure_index(self, song: Song, sample_pos: int) -> int:
         if not song.tracks:
@@ -245,69 +301,146 @@ class Transport:
             buf[pos : pos + take] += clk[:take]
         return buf, clicks
 
-    def _slice_tracks_and_metro(self, song: Song, start_s: int, end_s: int, speed: float) -> tuple[list[np.ndarray], np.ndarray]:
+    # --- Слайсинг с WSOLA ---
+
+    def _slice_tracks_and_metro(
+        self,
+        song: Song,
+        start_s: int,
+        end_s: int,
+        speed: float,
+        allow_wsola_compute: bool = True,
+    ) -> tuple[list[np.ndarray], np.ndarray]:
         if not self._track_buffers_1x:
             return [], np.zeros((0, 2), dtype=np.float32)
 
+        sr = song.sample_rate
         max_len = self._track_buffers_1x[0].shape[0]
         s0 = max(0, min(start_s, max_len - 1))
         s1 = max(s0 + 1, min(end_s, max_len))
         orig_span = s1 - s0
 
         metro_1x = self._build_metro_1x_range(song, s0, s1)
+
         if abs(speed - 1.0) < 1e-3:
             return [b[s0:s1] for b in self._track_buffers_1x], metro_1x
 
-        target_len = max(1, int(round(orig_span / max(0.10, speed))))
-        idx = np.minimum(orig_span - 1, (np.arange(target_len, dtype=np.int64) * orig_span) // target_len)
-        return [b[s0:s1][idx] for b in self._track_buffers_1x], metro_1x[idx]
+        target_len = max(1, int(round(orig_span / max(0.10, float(speed)))))
+        use_wsola = (orig_span >= MIN_SAMPLES_FOR_WSOLA) and (
+            orig_span <= int(MAX_STRETCH_SECONDS * sr)
+        )
+
+        track_bufs: list[np.ndarray] = []
+        for i, b in enumerate(self._track_buffers_1x):
+            sliced = b[s0:s1]
+            if use_wsola:
+                key = (i, s0, s1, round(float(speed), 4))
+                cached = self._stretch_cache.get(key)
+                if cached is not None:
+                    self._last_stretch_engine = "wsola"
+                    track_bufs.append(cached)
+                    continue
+                if allow_wsola_compute:
+                    stretched, eng, err = stretch_wsola(sliced, speed, sr)
+                    self._last_stretch_engine = eng
+                    self._last_stretch_error = err
+                    if len(self._stretch_cache) >= self._stretch_cache_limit:
+                        try:
+                            del self._stretch_cache[next(iter(self._stretch_cache))]
+                        except Exception:
+                            pass
+                    self._stretch_cache[key] = stretched
+                    track_bufs.append(stretched)
+                    continue
+            if self._last_stretch_engine != "wsola":
+                self._last_stretch_engine = "resample"
+            track_bufs.append(resample_fast(sliced, speed))
+
+        if metro_1x.shape[0] == 0:
+            metro_stretched = np.zeros((target_len, 2), dtype=np.float32)
+        else:
+            metro_stretched = resample_fast(metro_1x, speed)
+            if metro_stretched.shape[0] > target_len:
+                metro_stretched = metro_stretched[:target_len]
+            elif metro_stretched.shape[0] < target_len:
+                pad = np.zeros((target_len - metro_stretched.shape[0], 2), dtype=np.float32)
+                metro_stretched = np.vstack([metro_stretched, pad])
+
+        return track_bufs, metro_stretched
+
+    # --- Пересборка буфера с защитой от повторного входа ---
 
     def _rebuild_playback_buffer_async(self, keep_pos: bool, with_preroll: bool, on_done=None) -> None:
         if not self._tracks_ready or self.song_handle is None:
             return
+
+        if self._is_rebuilding_buffer:
+            self._rebuild_pending = True
+            self._pending_rebuild_args = (keep_pos, with_preroll, on_done)
+            return
+
         self._build_gen += 1
         gen = self._build_gen
+        self._is_rebuilding_buffer = True
+        self._last_stretch_engine = "none"
+        self._last_stretch_error = ""
         saved_sample = self.audible_sample_pos if keep_pos else None
 
         def _worker():
-            song = self.song_handle.get_song()
-            total = song.total_samples()
-            if total <= 0 or self._build_gen != gen:
-                return
-            if self.loop is None:
-                self.loop = LoopRegion(0, total, self.current_speed_factor, 0.05, 0)
+            try:
+                song = self.song_handle.get_song()
+                total = song.total_samples()
+                if total <= 0 or self._build_gen != gen:
+                    return
+                if self.loop is None:
+                    self.loop = LoopRegion(0, total, self.current_speed_factor, 0.05, 0)
 
-            start_s = max(0, min(self.loop.start_sample, total - 1))
-            end_s = max(start_s + 1, min(self.loop.end_sample, total))
-            is_loop = (end_s - start_s) < total
-            spd = self.current_speed_factor
+                start_s = max(0, min(self.loop.start_sample, total - 1))
+                end_s = max(start_s + 1, min(self.loop.end_sample, total))
+                is_loop = (end_s - start_s) < total
+                spd = self.current_speed_factor
 
-            preroll_buf, clicks = self._build_preroll_buffer(
-                song, start_s, with_preroll and (self.loop.pre_roll_clicks > 0), spd
-            )
-            track_bufs, metro_buf = self._slice_tracks_and_metro(song, start_s, end_s, spd)
-            if self._build_gen != gen:
-                return
+                preroll_buf, clicks = self._build_preroll_buffer(
+                    song, start_s, with_preroll and (self.loop.pre_roll_clicks > 0), spd
+                )
+                track_bufs, metro_buf = self._slice_tracks_and_metro(
+                    song, start_s, end_s, spd, allow_wsola_compute=True
+                )
+                if self._build_gen != gen:
+                    return
 
-            self._preroll_total_samples = int(preroll_buf.shape[0])
-            self._preroll_clicks = clicks
-            self._play_start_sample = start_s
-            self.audio.metro_gain = 0.0 if self.metro_mode == "off" else self.metro_volume
-            self.audio.set_prepared_audio(
-                preroll_buf=preroll_buf,
-                track_bufs=track_bufs,
-                track_gains=self._compute_effective_gains(),
-                is_loop=is_loop,
-                orig_start_sample=start_s,
-                orig_span_samples=(end_s - start_s),
-                speed_factor=spd,
-                target_orig_sample=saved_sample,
-                metro_buf=metro_buf,
-            )
-            if callable(on_done):
-                on_done()
+                self._preroll_total_samples = int(preroll_buf.shape[0])
+                self._preroll_clicks = clicks
+                self._play_start_sample = start_s
+                self.audio.metro_gain = 0.0 if self.metro_mode == "off" else self.metro_volume
+                self.audio.set_prepared_audio(
+                    preroll_buf=preroll_buf,
+                    track_bufs=track_bufs,
+                    track_gains=self._compute_effective_gains(),
+                    is_loop=is_loop,
+                    orig_start_sample=start_s,
+                    orig_span_samples=(end_s - start_s),
+                    speed_factor=spd,
+                    target_orig_sample=saved_sample,
+                    metro_buf=metro_buf,
+                )
+                if callable(on_done):
+                    on_done()
+            finally:
+                if self._build_gen == gen:
+                    self._is_rebuilding_buffer = False
+                    if self._rebuild_pending:
+                        self._rebuild_pending = False
+                        args = self._pending_rebuild_args
+                        self._pending_rebuild_args = None
+                        if args:
+                            self._rebuild_playback_buffer_async(args[0], args[1], args[2])
+                        else:
+                            self._rebuild_playback_buffer_async(True, False)
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    # --- Установка петли ---
 
     def set_loop_measures(self, start_measure: int, end_measure: int, speed_factor: float = 1.0) -> LoopRegion:
         song = self.song_handle.get_song()
@@ -316,12 +449,25 @@ class Transport:
         m1 = max(m0, min(end_measure, len(measures) - 1))
         s0 = measures[m0].start_sample
         s1 = measures[m1].start_sample + measures[m1].duration_sample
-        self.current_speed_factor = max(0.10, min(2.5, float(speed_factor)))
-        self.loop = LoopRegion(start_sample=s0, end_sample=s1, speed_factor=self.current_speed_factor)
+        spd = max(0.10, min(2.5, float(speed_factor)))
+
+        if (
+            self.loop is not None
+            and self.loop.start_sample == s0
+            and self.loop.end_sample == s1
+            and abs(self.loop.speed_factor - spd) < 1e-4
+            and abs(self.current_speed_factor - spd) < 1e-4
+        ):
+            return self.loop
+
+        self.current_speed_factor = spd
+        self.loop = LoopRegion(start_sample=s0, end_sample=s1, speed_factor=spd)
         cur = self.audible_sample_pos
         inside = self._is_playing and (s0 <= cur < s1)
         self._rebuild_playback_buffer_async(keep_pos=inside, with_preroll=False)
         return self.loop
+
+    # --- Управление воспроизведением ---
 
     def seek_to_sample(self, target_sample: int) -> None:
         song = self.song_handle.get_song()
@@ -361,7 +507,9 @@ class Transport:
         preroll_buf, clicks = self._build_preroll_buffer(
             song, actual_start, self.loop.pre_roll_clicks > 0, spd
         )
-        track_bufs, metro_buf = self._slice_tracks_and_metro(song, actual_start, end_s, spd)
+        track_bufs, metro_buf = self._slice_tracks_and_metro(
+            song, actual_start, end_s, spd, allow_wsola_compute=False
+        )
 
         self._preroll_total_samples = int(preroll_buf.shape[0])
         self._preroll_clicks = clicks

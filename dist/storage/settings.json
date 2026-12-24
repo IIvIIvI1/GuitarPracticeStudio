@@ -1,0 +1,8 @@
+{
+  "audio": {
+    "device_name": "CABLE-A Input (VB-Audio Cable A)",
+    "hostapi": "Windows WASAPI",
+    "sample_rate": 48000,
+    "blocksize": 256
+  }
+}

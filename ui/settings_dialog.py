@@ -10,11 +10,14 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
+    QMessageBox,
     QPushButton,
     QVBoxLayout,
 )
 
 from storage.app_storage import AppStorage
+from ui.icons import icon
+
 
 def list_audio_outputs() -> list[tuple[str, str, int]]:
     """Возвращает [(device_name, hostapi, default_sr)] с приоритетом Windows WASAPI."""
@@ -35,8 +38,9 @@ def list_audio_outputs() -> list[tuple[str, str, int]]:
             others.append(item)
     return wasapi + others
 
+
 class SettingsDialog(QDialog):
-    """Окно настроек аудиовыхода (Р-5) и слота пользовательского банка .sf2 (Р-9)."""
+    """Окно настроек аудиовыхода и слота пользовательского банка .sf2."""
 
     def __init__(self, storage: AppStorage, current_cfg: dict, parent=None) -> None:
         super().__init__(parent)
@@ -46,26 +50,41 @@ class SettingsDialog(QDialog):
         self.installed_bank_path: str | None = None
 
         self.setWindowTitle("Настройки звука и банка инструментов")
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(560)
         if parent is not None:
             self.setStyleSheet(parent.styleSheet())
 
         self._build_ui()
+
+    @staticmethod
+    def _repolish(widget) -> None:
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
+
+    def _section_header(self, icon_name: str, text: str) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        ic = QLabel()
+        ic.setPixmap(icon(icon_name, "#10b981", 18).pixmap(18, 18))
+        row.addWidget(ic)
+        lbl = QLabel(text)
+        lbl.setFont(QFont("Segoe UI", 11, QFont.Bold))
+        row.addWidget(lbl, 1)
+        return row
+
     def _build_ui(self) -> None:
         lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 16, 18, 16)
         lay.setSpacing(14)
 
-        # Секция 1: Аудиовыход (Р-5)
+        # Секция 1: Аудиовыход
         card_audio = QFrame()
         card_audio.setProperty("class", "Card")
         al = QVBoxLayout(card_audio)
         al.setContentsMargins(14, 12, 14, 12)
         al.setSpacing(8)
 
-        hdr_a = QLabel("🔊 Аудиоустройство вывода (Windows WASAPI)")
-        hdr_a.setFont(QFont("Segoe UI", 11, QFont.Bold))
-        al.addWidget(hdr_a)
+        al.addLayout(self._section_header("volume", "Аудиоустройство вывода (Windows WASAPI)"))
 
         self.out_combo = QComboBox()
         saved_name = self.current_cfg.get("device_name", "")
@@ -81,22 +100,22 @@ class SettingsDialog(QDialog):
         al.addWidget(self.out_combo)
 
         bs = self.current_cfg.get("blocksize", 256)
-        hint_a = QLabel(f"Размер буфера: {bs} сэмплов · Рекомендуется WASAPI для минимальной задержки без щелчков.")
+        hint_a = QLabel(
+            f"Размер буфера: {bs} сэмплов · Рекомендуется WASAPI для минимальной задержки без щелчков."
+        )
         hint_a.setProperty("class", "Muted")
         hint_a.setWordWrap(True)
         al.addWidget(hint_a)
         lay.addWidget(card_audio)
 
-        # Секция 2: Свой банк .sf2 (Р-9)
+        # Секция 2: свой банк .sf2
         card_bank = QFrame()
         card_bank.setProperty("class", "Card")
         bl = QVBoxLayout(card_bank)
         bl.setContentsMargins(14, 12, 14, 12)
         bl.setSpacing(8)
 
-        hdr_b = QLabel("🎹 Пользовательский SoundFont-банк (.sf2)")
-        hdr_b.setFont(QFont("Segoe UI", 11, QFont.Bold))
-        bl.addWidget(hdr_b)
+        bl.addLayout(self._section_header("music", "Пользовательский SoundFont-банк (.sf2)"))
 
         has_sf2 = self.storage.get_active_user_bank() is not None
         status_txt = "Активен: storage/user_bank.sf2" if has_sf2 else "Не загружен (используется встроенный синтез)"
@@ -104,14 +123,19 @@ class SettingsDialog(QDialog):
         self.bank_status_lbl.setProperty("class", "Accent" if has_sf2 else "Muted")
         bl.addWidget(self.bank_status_lbl)
 
-        # Обязательное предупреждение Р-9 идёт ДО кнопки "Добавить"
         warn_lbl = QLabel(
             "Этот банк добавлен вами, не входит в программу. Вы отвечаете за его лицензию "
             "и использование. Программа не проверяет и не ограничивает его содержимое. "
             "Коммерческое использование — только под вашу ответственность."
         )
         warn_lbl.setWordWrap(True)
-        warn_lbl.setStyleSheet("color: #cbd5e1; background-color: #0f172a; padding: 10px; border-radius: 7px;")
+        warn_lbl.setStyleSheet(
+            "color: #d8cfc4;"
+            " background-color: #1f1915;"
+            " border: 1px solid #2f261f;"
+            " border-radius: 7px;"
+            " padding: 10px;"
+        )
         bl.addWidget(warn_lbl)
 
         btn_add_bank = QPushButton("Добавить свой банк (.sf2)…")
@@ -120,7 +144,6 @@ class SettingsDialog(QDialog):
         bl.addWidget(btn_add_bank, 0, Qt.AlignLeft)
         lay.addWidget(card_bank)
 
-        # Кнопки сохранения / закрытия
         bottom = QHBoxLayout()
         bottom.addStretch(1)
         btn_cancel = QPushButton("Отмена")
@@ -136,10 +159,15 @@ class SettingsDialog(QDialog):
         path, _ = QFileDialog.getOpenFileName(self, "Выберите файл SoundFont (.sf2)", "", "SoundFont (*.sf2)")
         if not path:
             return
-        installed = self.storage.install_user_bank(path)
+        try:
+            installed = self.storage.install_user_bank(path)
+        except Exception as exc:
+            QMessageBox.warning(self, "SoundFont", str(exc))
+            return
         self.installed_bank_path = installed
         self.bank_status_lbl.setText("Подключён на текущую сессию: storage/user_bank.sf2")
         self.bank_status_lbl.setProperty("class", "Accent")
+        self._repolish(self.bank_status_lbl)
 
     def _on_apply(self) -> None:
         self.selected_device = self.out_combo.currentData()

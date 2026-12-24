@@ -1,24 +1,51 @@
-Remove-Item -Recurse -Force .git
-@"
+# Python
 .venv/
-venv/
 __pycache__/
-*.py[cod]
-*.spec
-build/
-dist/
-.vscode/
-.idea/
-storage/*.json
-storage/*.sf2
-storage/exercises/
-storage/sessions/
+*.pyc
+*.pyo
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Звуковые банки
 *.sf2
-*.gp
+*.sf3
+storage/user_bank.sf2
+storage/drum_kit.sf2
+
+# Аудио-файлы (тесты и черновики)
+*.mp3
+*.wav
+*.flac
+*.ogg
+*.m4a
+
+# Табулатуры в корне проекта (пользовательские)
 *.gp3
 *.gp4
 *.gp5
 *.gpx
-*.gsp
-tabs/
-"@ | Set-Content -Encoding UTF8 .gitignore
+*.gp
+*.gtp
+
+# Логи и временные
+*.log
+logs/
+tree.txt
+
+# Игнорируем «чёрновые» скрипты-проверки, если это временные
+# (раскомментируйте, если они одноразовые)
+# check_*.py
+# test_wsola.py
+# test_render_drums.py
+ai_tools/
+
+# Fixtures � copyrighted tabulatures, not for public distribution.
+# Kept locally for parser tests only.
+tests/fixtures/*.gp3
+tests/fixtures/*.gp4
+tests/fixtures/*.gp5
+tests/fixtures/*.gpx
+tests/fixtures/*.gp
+tests/fixtures/*.gtp

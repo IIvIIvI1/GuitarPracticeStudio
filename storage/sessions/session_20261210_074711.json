@@ -1,0 +1,23 @@
+{
+  "started_at": "2026-12-10T07:45:15.944028+03:00",
+  "saved_at": "2026-12-10T07:47:11.166005+03:00",
+  "song_ref": "piraty_karibskogo_morya-he_s_a_pirate (1).gp4",
+  "loops_run": 0,
+  "stumble_marks": [
+    {
+      "sample_pos": 1681300,
+      "measure_index": 42,
+      "reason": "early_stop"
+    },
+    {
+      "sample_pos": 72000,
+      "measure_index": 1,
+      "reason": "transport_pause"
+    },
+    {
+      "sample_pos": 741134,
+      "measure_index": 18,
+      "reason": "early_stop"
+    }
+  ]
+}

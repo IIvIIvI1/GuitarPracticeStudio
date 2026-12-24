@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import time
-from PySide6.QtCore import QEvent, Qt, QTimer, QUrl
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtWidgets import (
     QApplication,
@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSlider,
+    QSplitter,
     QVBoxLayout,
     QWidget,
     QWidgetAction,
@@ -28,10 +29,12 @@ from core.builtin_demos import DEMO_CATALOG, create_builtin_demo_handle
 from core.gp_importer import LazySongHandle, open_gp_file
 from core.models import Exercise, LoopRegion
 from core.synth_engine import SynthEngine
+from core.tab_edits import TabEdit, TabEditStore, compute_file_sha256
 from core.transport import Transport
 from storage.app_storage import AppStorage
-from storage.exercise_store import ExerciseStore, compute_file_sha256
+from storage.exercise_store import ExerciseStore, compute_file_sha256 as _sha256_file
 from ui.i18n import load_lang, save_lang, tr
+from ui.icons import ensure_icon_files, icon
 from ui.settings_dialog import SettingsDialog
 from ui.song_adapter import sample_to_segment_and_beat, track_to_view_segments
 from ui.widgets.fretboard_widget import FretboardWidget
@@ -39,68 +42,348 @@ from ui.widgets.minimap_widget import MinimapWidget
 from ui.widgets.mixer_widget import MixerWidget
 from ui.widgets.scroll_track_widget import ScrollTrackWidget
 
-SUPPORTED_FILTER = "Guitar Pro (*.gp3 *.gp4 *.gp5 *.gpx *.gp);;All files (*.*)"
+SUPPORTED_FILTER = "Guitar Pro (*.gp3 *.gp4 *.gp5 *.gpx *.gp *.gtp);;All files (*.*)"
+
 STUDIO_QSS = """
-QMainWindow, QWidget#Root { background-color: #090d16; color: #f8fafc; font-family: 'Segoe UI'; font-size: 14px; }
-QFrame.Card { background-color: #111827; border: 1px solid #1f2937; border-radius: 12px; }
-QFrame.DockCard { background-color: #0f172a; border: 1px solid #1e293b; border-radius: 10px; }
-QFrame.WarnBanner { background-color: #451a03; border: 1px solid #d97706; border-radius: 8px; }
-QLabel { color: #e2e8f0; }
-QLabel.Muted { color: #94a3b8; font-size: 12px; }
-QLabel.SectionHdr { color: #64748b; font-size: 11px; font-weight: bold; letter-spacing: 0.6px; }
-QLabel.Accent { color: #38bdf8; font-weight: bold; }
-QPushButton {
-    background-color: #1e293b; color: #f1f5f9; border: 1px solid #334155;
-    border-radius: 8px; padding: 6px 11px; font-weight: 600;
+/* ===== Тёплая тёмная база (вдохновлено палисандром и тёплым светом) ===== */
+QMainWindow, QWidget#Root {
+    background-color: #12100e;
+    color: #f5eee6;
+    font-family: 'Segoe UI', 'Inter', sans-serif;
+    font-size: 13px;
 }
-QPushButton:hover { background-color: #334155; border-color: #475569; }
-QPushButton:pressed { background-color: #0f172a; }
-QPushButton#BtnPrimary { background-color: #1d4ed8; border-color: #3b82f6; color: #ffffff; }
-QPushButton#BtnPrimary:hover { background-color: #2563eb; }
-QPushButton#BtnResume { background-color: #065f46; border-color: #10b981; color: #ecfdf5; font-weight: bold; }
-QPushButton#BtnResume:hover { background-color: #047857; }
-QPushButton#BtnGuitarMode:checked { background-color: #7c3aed; border-color: #a78bfa; color: #ffffff; font-weight: bold; }
-QPushButton#BtnPlay { background-color: #10b981; border-color: #059669; color: #052e16; font-size: 15px; font-weight: bold; padding: 8px 18px; }
-QPushButton#BtnPlay:hover { background-color: #34d399; }
-QPushButton#BtnStop { background-color: #ef4444; border-color: #dc2626; color: #ffffff; font-size: 15px; font-weight: bold; padding: 8px 18px; }
-QComboBox { background-color: #0f172a; color: #f8fafc; border: 1px solid #334155; border-radius: 8px; padding: 6px 10px; }
-QMenu { background-color: #111827; color: #f1f5f9; border: 1px solid #334155; padding: 6px; }
-QMenu::item { padding: 6px 18px; border-radius: 6px; }
-QMenu::item:selected { background-color: #1e293b; }
+QFrame.Card {
+    background-color: #1a1613;
+    border: 1px solid #2a231e;
+    border-radius: 10px;
+}
+QFrame.DockCard {
+    background-color: #151210;
+    border: 1px solid #241e1a;
+    border-radius: 8px;
+}
+QFrame.WarnBanner {
+    background-color: #3a2010;
+    border: 1px solid #b45309;
+    border-radius: 8px;
+}
+QLabel { color: #f5eee6; }
+QLabel.Muted { color: #9c9186; font-size: 11px; }
+QLabel.SectionHdr {
+    color: #7a6f65;
+    font-size: 10px;
+    font-weight: bold;
+    letter-spacing: 0.8px;
+}
+QLabel.Accent { color: #10b981; font-weight: 600; }
+
+/* ===== Кнопки ===== */
+QPushButton {
+    background-color: #211c18;
+    color: #f5eee6;
+    border: 1px solid #342c26;
+    border-radius: 7px;
+    padding: 6px 12px;
+    font-weight: 500;
+    min-height: 20px;
+}
+QPushButton:hover {
+    background-color: #2b241f;
+    border-color: #463c34;
+}
+QPushButton:pressed {
+    background-color: #191512;
+}
+QPushButton:disabled {
+    color: #574e46;
+    background-color: #171411;
+    border-color: #241e1a;
+}
+QPushButton#BtnPrimary {
+    background-color: #059669;
+    border-color: #10b981;
+    color: #ffffff;
+    font-weight: 600;
+}
+QPushButton#BtnPrimary:hover {
+    background-color: #10b981;
+}
+QPushButton#BtnResume {
+    background-color: #0d2a1c;
+    border-color: #065f46;
+    color: #a7f3d0;
+    font-weight: 600;
+}
+QPushButton#BtnResume:hover {
+    background-color: #14532d;
+    border-color: #10b981;
+}
+QPushButton#BtnGuitarMode:checked {
+    background-color: #4c1d95;
+    border-color: #7c3aed;
+    color: #ede9fe;
+    font-weight: 600;
+}
+QPushButton#BtnPlay {
+    background-color: #10b981;
+    border-color: #059669;
+    color: #041f14;
+    font-size: 14px;
+    font-weight: 700;
+    padding: 8px 20px;
+    border-radius: 8px;
+}
+QPushButton#BtnPlay:hover {
+    background-color: #34d399;
+}
+QPushButton#BtnStop {
+    background-color: #dc2626;
+    border-color: #ef4444;
+    color: #ffffff;
+    font-size: 14px;
+    font-weight: 700;
+    padding: 8px 20px;
+    border-radius: 8px;
+}
+QPushButton#BtnStop:hover {
+    background-color: #ef4444;
+}
+
+/* Активная петля A/B */
+QPushButton[loopActive="true"] {
+    background-color: #064e3b;
+    border-color: #10b981;
+    color: #a7f3d0;
+    font-weight: 700;
+}
+
+/* Компактная кнопка меню ⋯ */
+QPushButton#BtnMenu {
+    background-color: transparent;
+    border: 1px solid transparent;
+    padding: 5px 9px;
+    font-size: 16px;
+    font-weight: 700;
+}
+QPushButton#BtnMenu:hover {
+    background-color: #2b241f;
+    border-color: #3f352e;
+}
+
+/* ===== QComboBox ===== */
+QComboBox {
+    background-color: #151210;
+    color: #f5eee6;
+    border: 1px solid #342c26;
+    border-radius: 7px;
+    padding: 5px 24px 5px 10px;
+    min-height: 22px;
+}
+QComboBox:hover {
+    border-color: #463c34;
+}
+QComboBox::drop-down {
+    border: none;
+    width: 20px;
+}
+QComboBox QAbstractItemView {
+    background-color: #1a1613;
+    color: #f5eee6;
+    border: 1px solid #342c26;
+    selection-background-color: #2b241f;
+    selection-color: #ffffff;
+    border-radius: 6px;
+    padding: 4px;
+}
+
+/* ===== QMenu ===== */
+QMenu {
+    background-color: #1a1613;
+    color: #f5eee6;
+    border: 1px solid #342c26;
+    border-radius: 8px;
+    padding: 6px;
+}
+QMenu::item {
+    padding: 6px 20px 6px 12px;
+    border-radius: 5px;
+}
+QMenu::item:selected {
+    background-color: #2b241f;
+}
+QMenu::separator {
+    height: 1px;
+    background-color: #2a231e;
+    margin: 4px 8px;
+}
+
+/* ===== QSlider ===== */
+QSlider::groove:horizontal {
+    height: 4px;
+    background-color: #2a231e;
+    border-radius: 2px;
+}
+QSlider::handle:horizontal {
+    background-color: #10b981;
+    width: 14px;
+    height: 14px;
+    margin: -5px 0;
+    border-radius: 7px;
+    border: 1px solid #059669;
+}
+QSlider::handle:horizontal:hover {
+    background-color: #34d399;
+}
+QSlider::sub-page:horizontal {
+    background-color: #10b981;
+    border-radius: 2px;
+}
+
+/* ===== QSplitter ===== */
+QSplitter::handle {
+    background-color: #241e1a;
+    height: 3px;
+}
+QSplitter::handle:hover {
+    background-color: #3b312b;
+}
+
+/* ===== QScrollBar ===== */
+QScrollBar:vertical {
+    background: transparent;
+    width: 8px;
+    margin: 0;
+}
+QScrollBar::handle:vertical {
+    background: #3b312b;
+    border-radius: 4px;
+    min-height: 30px;
+}
+QScrollBar::handle:vertical:hover {
+    background: #4e423a;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0;
+}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+    background: none;
+}
+QScrollBar:horizontal {
+    background: transparent;
+    height: 8px;
+    margin: 0;
+}
+QScrollBar::handle:horizontal {
+    background: #3b312b;
+    border-radius: 4px;
+    min-width: 30px;
+}
+QScrollBar::handle:horizontal:hover {
+    background: #4e423a;
+}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+    width: 0;
+}
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
+    background: none;
+}
+
+/* ===== QToolTip ===== */
+QToolTip {
+    background-color: #241e1a;
+    color: #f5eee6;
+    border: 1px solid #3f352e;
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 12px;
+}
+
+/* ===== Разделители и пилюля зума ===== */
+QFrame.VSep {
+    background-color: #2a231e;
+    max-width: 1px;
+    min-width: 1px;
+    border: none;
+}
+QFrame#ZoomGroup {
+    background-color: #151210;
+    border: 1px solid #342c26;
+    border-radius: 7px;
+}
+QFrame#ZoomGroup QPushButton {
+    border: none;
+    background: transparent;
+    padding: 4px;
+    min-height: 22px;
+    min-width: 26px;
+}
+QFrame#ZoomGroup QPushButton:hover {
+    background-color: #2b241f;
+    border-radius: 5px;
+}
+QFrame#ZoomGroup QPushButton:pressed {
+    background-color: #191512;
+}
+
+/* ===== Статус-бар ===== */
+QStatusBar {
+    background-color: #151210;
+    color: #9c9186;
+    border-top: 1px solid #241e1a;
+    font-size: 11px;
+}
+QStatusBar::item {
+    border: none;
+}
 """
+
+
 class MainWindow(QMainWindow):
     def __init__(self, storage: AppStorage) -> None:
         super().__init__()
         self.storage = storage
         self.ex_store = ExerciseStore(storage.storage_dir)
+        self.tab_edit_store = TabEditStore(storage.storage_dir)
+        self._current_tab_sha256: str = ""
         self.current_exercise: Exercise | None = None
         self.current_tab_path: str = ""
         self.listen_play_mode: bool = False
         self.guitar_mode: bool = False
         self._last_listen_play_pass: int = -1
         self.lang = load_lang(self.storage.storage_dir)
+        self.sync_offset_ms: int = int(self.storage.load_sync_offset_ms())
+
+        ensure_icon_files()
 
         self.setWindowTitle("Guitar Practice Studio")
-        self.resize(1440, 820)
-        self.setMinimumSize(1120, 700)
+        self.resize(1440, 860)
+        self.setMinimumSize(1120, 720)
         self.setStyleSheet(STUDIO_QSS)
 
         self.audio_cfg = self.storage.load_audio_settings()
         self.audio_out = AudioOut(
             device_name=self.audio_cfg["device_name"],
-            blocksize=max(512, int(self.audio_cfg["blocksize"])),
+            blocksize=max(1024, int(self.audio_cfg["blocksize"])),
             hostapi=self.audio_cfg["hostapi"],
         )
 
         self.synth = SynthEngine(user_bank_path=self.storage.get_active_user_bank())
         self.song_handle: LazySongHandle | None = None
         self.transport: Transport | None = None
+
         self.active_track_idx: int = 0
+        self.active_track_b_idx: int | None = None
+
         self.segments: list[dict] = []
         self.beat_offsets: list[float] = []
         self.sample_starts: list[int] = []
         self.total_beats: float = 0.0
         self.current_seg_idx: int = 0
+
+        self.segments_b: list[dict] = []
+        self.beat_offsets_b: list[float] = []
+        self.sample_starts_b: list[int] = []
+        self.current_seg_b_idx: int = 0
 
         self.song_bpm: int = 120
         self.reference_bpm: int = 120
@@ -115,6 +398,12 @@ class MainWindow(QMainWindow):
         self.loop_m_end: int = 3
         self.lead_in_bars: int = 0
 
+        self._step_mode_active: bool = False
+        self._pending_play: bool = False
+        self._step_loops_at_start: int = 0
+        self._step_start_measure: int = 0
+        self._pitch_hint_shown: bool = False
+
         self._scrub_dir: int = 0
         self._scrub_beat: float = 0.0
         self._scrub_last_t: float = 0.0
@@ -127,11 +416,33 @@ class MainWindow(QMainWindow):
         self._ui_timer.setInterval(16)
         self._ui_timer.timeout.connect(self._on_ui_tick)
 
+        self._bg_status_text: str = ""
+
         self._build_ui()
         self._apply_language()
         self._check_soundfont_status()
         self._load_builtin_demo("chromatic_1234")
         QApplication.instance().installEventFilter(self)
+
+    # --- Вспомогательные методы для текста ---
+
+    @staticmethod
+    def _clean_btn_text(txt: str) -> str:
+        for ch in (
+            "🎸", "🎵", "📂", "🎯", "🎚", "🔍", "♥", "❤️", "📥", "📤",
+            "➕", "🗑", "⏱", "💡", "✏️", "🔁", "🎼", "🎶", "⚙", "⋯",
+        ):
+            txt = txt.replace(ch, "")
+        return " ".join(txt.split()).strip()
+
+    def _safe_tr(self, key: str, fallback_ru: str, fallback_en: str) -> str:
+        val = tr(self.lang, key)
+        if not val or val == key or val.startswith(key):
+            return fallback_ru if self.lang == "ru" else fallback_en
+        return self._clean_btn_text(val)
+
+    # --- Горячие клавиши ---
+
     def eventFilter(self, obj, event):
         if not self.isActiveWindow():
             return False
@@ -139,7 +450,10 @@ class MainWindow(QMainWindow):
         if etype == QEvent.KeyPress:
             key = event.key()
             if key == Qt.Key_Space and not event.isAutoRepeat():
-                self._on_toggle_play()
+                if event.modifiers() & Qt.ShiftModifier:
+                    self._on_step_play()
+                else:
+                    self._on_toggle_play()
                 return True
             if key in (Qt.Key_Left, Qt.Key_Right):
                 if not event.isAutoRepeat():
@@ -163,9 +477,19 @@ class MainWindow(QMainWindow):
             if key == Qt.Key_G and not event.isAutoRepeat():
                 self.btn_guitar_mode.toggle()
                 return True
+            if key == Qt.Key_BracketLeft and not event.isAutoRepeat():
+                if event.modifiers() & Qt.ShiftModifier:
+                    self._change_sync_offset(-10)
+                    return True
+            if key == Qt.Key_BracketRight and not event.isAutoRepeat():
+                if event.modifiers() & Qt.ShiftModifier:
+                    self._change_sync_offset(10)
+                    return True
             if key == Qt.Key_Escape and not event.isAutoRepeat():
                 if self.transport and self.transport.is_playing:
                     self._stop_playback()
+                elif self.scrolltrack.clear_selection():
+                    self.pos_lbl.setText(self._safe_tr("ready_hint", "Готово", "Ready"))
                 else:
                     self._on_clear_loop()
                 return True
@@ -175,6 +499,8 @@ class MainWindow(QMainWindow):
                 return True
         return super().eventFilter(obj, event)
 
+    # --- Сборка интерфейса ---
+
     def _build_ui(self) -> None:
         root = QWidget()
         root.setObjectName("Root")
@@ -183,23 +509,45 @@ class MainWindow(QMainWindow):
         main_lay.setContentsMargins(12, 8, 12, 8)
         main_lay.setSpacing(6)
 
+        # ===== Статус-бар (постоянная сводка) =====
+        self.status_info_lbl = QLabel("")
+        self.status_info_lbl.setProperty("class", "Muted")
+        self.statusBar().addPermanentWidget(self.status_info_lbl)
+
+        # ===== Шапка (разгруженная: 4 группы + меню ⋯) =====
         header = QFrame()
         header.setProperty("class", "Card")
         hl = QHBoxLayout(header)
         hl.setContentsMargins(10, 6, 10, 6)
         hl.setSpacing(8)
 
-        brand = QLabel("🎸 GPS STUDIO")
+        def _vsep() -> QFrame:
+            sep = QFrame()
+            sep.setProperty("class", "VSep")
+            sep.setFixedWidth(1)
+            sep.setFixedHeight(22)
+            return sep
+
+        # --- Группа 1: бренд ---
+        brand_icon = QLabel()
+        brand_icon.setPixmap(icon("guitar", "#10b981", 18).pixmap(18, 18))
+        hl.addWidget(brand_icon)
+
+        brand = QLabel("GPS STUDIO")
         brand.setProperty("class", "Accent")
         brand.setFont(QFont("Segoe UI", 13, QFont.Bold))
         hl.addWidget(brand)
 
+        hl.addWidget(_vsep())
+
+        # --- Группа 2: файл ---
         self.btn_resume = QPushButton()
         self.btn_resume.setObjectName("BtnResume")
         self.btn_resume.setFocusPolicy(Qt.NoFocus)
         self.btn_resume.setVisible(False)
         self.btn_resume.clicked.connect(self._on_resume_latest)
         hl.addWidget(self.btn_resume)
+
         self.btn_open_menu = QPushButton()
         self.btn_open_menu.setObjectName("BtnPrimary")
         self.btn_open_menu.setFocusPolicy(Qt.NoFocus)
@@ -211,47 +559,82 @@ class MainWindow(QMainWindow):
         self.btn_demos.clicked.connect(self._on_show_demos_menu)
         hl.addWidget(self.btn_demos)
 
+        hl.addWidget(_vsep())
+
+        # --- Группа 3: название (растягивается) ---
         self.title_lbl = QLabel()
         self.title_lbl.setFont(QFont("Segoe UI", 13, QFont.Bold))
         hl.addWidget(self.title_lbl, 1)
 
+        hl.addWidget(_vsep())
+
+        # --- Группа 4: партии ---
         self.lbl_track = QLabel()
         hl.addWidget(self.lbl_track)
         self.track_combo = QComboBox()
-        self.track_combo.setMinimumWidth(165)
+        self.track_combo.setMinimumWidth(145)
         self.track_combo.setFocusPolicy(Qt.NoFocus)
         self.track_combo.currentIndexChanged.connect(self._on_track_changed)
         hl.addWidget(self.track_combo)
 
-        for txt, d in (("🔍-", -15), ("🔍+", 15)):
-            zb = QPushButton(txt)
-            zb.setFocusPolicy(Qt.NoFocus)
-            zb.clicked.connect(lambda _=False, delta=d: self._change_zoom(delta))
-            hl.addWidget(zb)
+        self.lbl_track_b = QLabel()
+        hl.addWidget(self.lbl_track_b)
+        self.track_b_combo = QComboBox()
+        self.track_b_combo.setMinimumWidth(130)
+        self.track_b_combo.setFocusPolicy(Qt.NoFocus)
+        self.track_b_combo.currentIndexChanged.connect(self._on_track_b_changed)
+        hl.addWidget(self.track_b_combo)
 
+        hl.addWidget(_vsep())
+
+        # --- Группа 5: зум (пилюля) ---
+        zoom_group = QFrame()
+        zoom_group.setObjectName("ZoomGroup")
+        zgl = QHBoxLayout(zoom_group)
+        zgl.setContentsMargins(3, 3, 3, 3)
+        zgl.setSpacing(2)
+
+        self.btn_zoom_out = QPushButton()
+        self.btn_zoom_out.setFocusPolicy(Qt.NoFocus)
+        self.btn_zoom_out.setIcon(icon("zoom-out", "#f5eee6", 16))
+        self.btn_zoom_out.setIconSize(QSize(16, 16))
+        self.btn_zoom_out.clicked.connect(lambda: self._change_zoom(-15))
+        zgl.addWidget(self.btn_zoom_out)
+
+        self.btn_zoom_in = QPushButton()
+        self.btn_zoom_in.setFocusPolicy(Qt.NoFocus)
+        self.btn_zoom_in.setIcon(icon("zoom-in", "#f5eee6", 16))
+        self.btn_zoom_in.setIconSize(QSize(16, 16))
+        self.btn_zoom_in.clicked.connect(lambda: self._change_zoom(15))
+        zgl.addWidget(self.btn_zoom_in)
+
+        self.btn_auto_zoom = QPushButton()
+        self.btn_auto_zoom.setFocusPolicy(Qt.NoFocus)
+        self.btn_auto_zoom.setIcon(icon("auto-zoom", "#f5eee6", 16))
+        self.btn_auto_zoom.setIconSize(QSize(16, 16))
+        self.btn_auto_zoom.clicked.connect(self._on_auto_zoom)
+        zgl.addWidget(self.btn_auto_zoom)
+
+        hl.addWidget(zoom_group)
+
+        hl.addStretch(1)
+
+        # Скрытый переключатель «За гитарой» (для горячей клавиши G и синхронизации)
         self.btn_guitar_mode = QPushButton()
         self.btn_guitar_mode.setObjectName("BtnGuitarMode")
         self.btn_guitar_mode.setCheckable(True)
-        self.btn_guitar_mode.setFocusPolicy(Qt.NoFocus)
+        self.btn_guitar_mode.setVisible(False)
         self.btn_guitar_mode.toggled.connect(self._on_toggle_guitar_mode)
-        hl.addWidget(self.btn_guitar_mode)
 
-        self.btn_lang = QPushButton()
-        self.btn_lang.setFocusPolicy(Qt.NoFocus)
-        self.btn_lang.clicked.connect(self._on_toggle_language)
-        hl.addWidget(self.btn_lang)
+        # Кнопка меню ⋯
+        self.btn_main_menu = QPushButton("⋯")
+        self.btn_main_menu.setObjectName("BtnMenu")
+        self.btn_main_menu.setFocusPolicy(Qt.NoFocus)
+        self.btn_main_menu.clicked.connect(self._on_show_main_menu)
+        hl.addWidget(self.btn_main_menu)
 
-        self.btn_settings = QPushButton()
-        self.btn_settings.setFocusPolicy(Qt.NoFocus)
-        self.btn_settings.clicked.connect(self._on_open_settings)
-        hl.addWidget(self.btn_settings)
-
-        self.btn_donate = QPushButton()
-        self.btn_donate.setFocusPolicy(Qt.NoFocus)
-        self.btn_donate.clicked.connect(self._on_open_donate_dialog)
-        hl.addWidget(self.btn_donate)
         main_lay.addWidget(header)
-
+        # ===== Баннер предупреждений =====
         self.warn_banner = QFrame()
         self.warn_banner.setProperty("class", "WarnBanner")
         self.warn_banner.setVisible(False)
@@ -264,15 +647,16 @@ class MainWindow(QMainWindow):
         btn_hide_warn.setFocusPolicy(Qt.NoFocus)
         btn_hide_warn.clicked.connect(lambda: self.warn_banner.setVisible(False))
         wl.addWidget(btn_hide_warn)
-        main_lay.addWidget(self.warn_banner)
+        main_lay.addWidget(self.warn_banner)        
 
+        # ===== HUD для режима «За гитарой» =====
         self.guitar_hud = QFrame()
         self.guitar_hud.setProperty("class", "DockCard")
         self.guitar_hud.setVisible(False)
         ghl = QHBoxLayout(self.guitar_hud)
-        ghl.setContentsMargins(12, 6, 12, 6)
+        ghl.setContentsMargins(12, 5, 12, 5)
         self.hud_tempo_lbl = QLabel()
-        self.hud_tempo_lbl.setFont(QFont("Segoe UI", 14, QFont.Bold))
+        self.hud_tempo_lbl.setFont(QFont("Segoe UI", 13, QFont.Bold))
         self.hud_tempo_lbl.setProperty("class", "Accent")
         ghl.addWidget(self.hud_tempo_lbl)
         ghl.addStretch(1)
@@ -280,30 +664,54 @@ class MainWindow(QMainWindow):
         self.hud_hint_lbl.setProperty("class", "Muted")
         ghl.addWidget(self.hud_hint_lbl)
         main_lay.addWidget(self.guitar_hud)
+
+        # ===== Мини-карта =====
         self.minimap = MinimapWidget()
         self.minimap.seekSegment.connect(self._jump_to_segment)
         main_lay.addWidget(self.minimap)
 
+        # ===== Дорожки табов (A и B) =====
+        self.track_splitter = QSplitter(Qt.Vertical)
+        self.track_splitter.setChildrenCollapsible(False)
+
         self.scrolltrack = ScrollTrackWidget()
         self.scrolltrack.set_tab_mode(True)
         self.scrolltrack.seekBeat.connect(self._on_scrolltrack_seek)
-        main_lay.addWidget(self.scrolltrack, 1)
+        self.scrolltrack.noteClicked.connect(self._on_scrolltrack_note_clicked)
+        self.scrolltrack.noteContextMenuRequested.connect(self._on_scrolltrack_note_context_menu)
+        self.track_splitter.addWidget(self.scrolltrack)
 
+        self.scrolltrack_b = ScrollTrackWidget()
+        self.scrolltrack_b.set_tab_mode(True)
+        self.scrolltrack_b.setMinimumHeight(200)
+        self.scrolltrack_b.setVisible(False)
+        self.scrolltrack_b.seekBeat.connect(self._on_scrolltrack_b_seek)
+        self.scrolltrack_b.noteContextMenuRequested.connect(self._on_scrolltrack_b_note_context_menu)
+        self.track_splitter.addWidget(self.scrolltrack_b)
+
+        self.track_splitter.setStretchFactor(0, 3)
+        self.track_splitter.setStretchFactor(1, 2)
+        main_lay.addWidget(self.track_splitter, 1)
+
+        # ===== Гриф =====
         self.fretboard = FretboardWidget()
         self.fretboard.noteClicked.connect(self._on_fret_preview_click)
         main_lay.addWidget(self.fretboard)
 
+        # ===== Микшер (скрыт) =====
         self.mixer_panel = MixerWidget()
         self.mixer_panel.setVisible(False)
         self.mixer_panel.channelChanged.connect(self._on_mixer_channel_changed)
         main_lay.addWidget(self.mixer_panel)
 
+        # ===== Нижний транспортный док (3 карточки) =====
         dock = QFrame()
         dock.setProperty("class", "Card")
         dl = QHBoxLayout(dock)
         dl.setContentsMargins(10, 6, 10, 6)
         dl.setSpacing(10)
 
+        # --- Карточка 1: Навигация и старт ---
         c_nav = QFrame()
         c_nav.setProperty("class", "DockCard")
         nl = QVBoxLayout(c_nav)
@@ -315,13 +723,17 @@ class MainWindow(QMainWindow):
 
         n_row = QHBoxLayout()
         n_row.setSpacing(5)
-        btn_b0 = QPushButton("⏮")
-        btn_b0.setFocusPolicy(Qt.NoFocus)
-        btn_b0.clicked.connect(lambda: self._jump_to_segment(0))
-        n_row.addWidget(btn_b0)
+        self.btn_b0 = QPushButton()
+        self.btn_b0.setFocusPolicy(Qt.NoFocus)
+        self.btn_b0.setIcon(icon("skip-back", "#f5eee6", 16))
+        self.btn_b0.setIconSize(QSize(16, 16))
+        self.btn_b0.clicked.connect(lambda: self._jump_to_segment(0))
+        n_row.addWidget(self.btn_b0)
 
         self.btn_bar_prev = QPushButton()
         self.btn_bar_prev.setFocusPolicy(Qt.NoFocus)
+        self.btn_bar_prev.setIcon(icon("chevron-left", "#f5eee6", 16))
+        self.btn_bar_prev.setIconSize(QSize(16, 16))
         self.btn_bar_prev.clicked.connect(lambda: self._step_measure(-1))
         n_row.addWidget(self.btn_bar_prev)
 
@@ -333,6 +745,8 @@ class MainWindow(QMainWindow):
 
         self.btn_bar_next = QPushButton()
         self.btn_bar_next.setFocusPolicy(Qt.NoFocus)
+        self.btn_bar_next.setIcon(icon("chevron-right", "#f5eee6", 16))
+        self.btn_bar_next.setIconSize(QSize(16, 16))
         self.btn_bar_next.clicked.connect(lambda: self._step_measure(1))
         n_row.addWidget(self.btn_bar_next)
         nl.addLayout(n_row)
@@ -342,6 +756,7 @@ class MainWindow(QMainWindow):
         nl.addWidget(self.pos_lbl)
         dl.addWidget(c_nav)
 
+        # --- Карточка 2: Петля A–B и тренировка ---
         c_loop = QFrame()
         c_loop.setProperty("class", "DockCard")
         ll = QVBoxLayout(c_loop)
@@ -352,11 +767,16 @@ class MainWindow(QMainWindow):
         ll.addWidget(self.hdr_loop)
         l_row = QHBoxLayout()
         l_row.setSpacing(5)
-        for text, slot in (("[ A", self._on_set_loop_a), ("B ]", self._on_set_loop_b)):
-            b = QPushButton(text)
-            b.setFocusPolicy(Qt.NoFocus)
-            b.clicked.connect(slot)
-            l_row.addWidget(b)
+
+        self.btn_loop_a = QPushButton("[ A")
+        self.btn_loop_a.setFocusPolicy(Qt.NoFocus)
+        self.btn_loop_a.clicked.connect(self._on_set_loop_a)
+        l_row.addWidget(self.btn_loop_a)
+
+        self.btn_loop_b = QPushButton("B ]")
+        self.btn_loop_b.setFocusPolicy(Qt.NoFocus)
+        self.btn_loop_b.clicked.connect(self._on_set_loop_b)
+        l_row.addWidget(self.btn_loop_b)
 
         self.btn_whole = QPushButton()
         self.btn_whole.setFocusPolicy(Qt.NoFocus)
@@ -380,6 +800,7 @@ class MainWindow(QMainWindow):
         ll.addWidget(self.loop_status_lbl)
         dl.addWidget(c_loop)
 
+        # --- Карточка 3: Темп и баланс ---
         c_tempo = QFrame()
         c_tempo.setProperty("class", "DockCard")
         tl = QVBoxLayout(c_tempo)
@@ -403,10 +824,10 @@ class MainWindow(QMainWindow):
         self.speed_lbl.setMinimumWidth(165)
         t_row.addWidget(self.speed_lbl)
 
-        btn_half = QPushButton("½")
-        btn_half.setFocusPolicy(Qt.NoFocus)
-        btn_half.clicked.connect(lambda: self._set_bpm(max(20, self.reference_bpm // 2)))
-        t_row.addWidget(btn_half)
+        self.btn_half = QPushButton("½")
+        self.btn_half.setFocusPolicy(Qt.NoFocus)
+        self.btn_half.clicked.connect(lambda: self._set_bpm(max(20, self.reference_bpm // 2)))
+        t_row.addWidget(self.btn_half)
 
         self.btn_orig = QPushButton()
         self.btn_orig.setFocusPolicy(Qt.NoFocus)
@@ -419,114 +840,278 @@ class MainWindow(QMainWindow):
         t_row.addWidget(self.btn_audio_menu)
         tl.addLayout(t_row)
 
-        self.mix_summary_lbl = QLabel()
-        self.mix_summary_lbl.setProperty("class", "Muted")
-        tl.addWidget(self.mix_summary_lbl)
-
         dl.addWidget(c_tempo, 1)
         main_lay.addWidget(dock)
+
+        # Ссылка для совместимости со старыми вызовами (если где-то ещё используется)
+        self.mix_summary_lbl = self.status_info_lbl
+
+    # --- Иконки и текст кнопок ---
+
+    def _set_play_button_visual(self, playing: bool) -> None:
+        if playing:
+            self.btn_play.setObjectName("BtnStop")
+            self.btn_play.setText(self._safe_tr("btn_stop", "Стоп", "Stop"))
+            self.btn_play.setIcon(icon("square", "#ffffff", 16))
+        else:
+            self.btn_play.setObjectName("BtnPlay")
+            self.btn_play.setText(self._safe_tr("btn_play", "Старт", "Play"))
+            self.btn_play.setIcon(icon("play", "#041f14", 16))
+        self.btn_play.setIconSize(QSize(16, 16))
+        self.btn_play.setStyle(self.btn_play.style())
+
+    def _update_guitar_hud_idle(self) -> None:
+        if not self.guitar_mode:
+            return
+        if self.transport and self.transport.is_playing:
+            return
+        cur_m = 1
+        if self.segments:
+            cur_m = self.segments[self.current_seg_idx].get("measure_idx", 0) + 1
+        if self.lang == "ru":
+            self.hud_tempo_lbl.setText(f"{self.target_bpm} BPM · Такт {cur_m}")
+        else:
+            self.hud_tempo_lbl.setText(f"{self.target_bpm} BPM · Bar {cur_m}")
 
     def _on_toggle_language(self) -> None:
         self.lang = "en" if self.lang == "ru" else "ru"
         save_lang(self.storage.storage_dir, self.lang)
         self._apply_language()
+
     def _apply_language(self) -> None:
         L = self.lang
-        self.btn_lang.setText(tr(L, "lang_btn"))
-        self.btn_open_menu.setText(tr(L, "open_tab"))
-        self.btn_demos.setText(tr(L, "demos"))
-        self.lbl_track.setText(tr(L, "track_lbl"))
-        self.btn_guitar_mode.setText(tr(L, "guitar_mode"))
-        self.btn_settings.setText(tr(L, "settings"))
-        self.btn_donate.setText(tr(L, "donate"))
-        self.hdr_nav.setText(tr(L, "sec_nav"))
-        self.btn_bar_prev.setText(tr(L, "btn_bar_prev"))
-        self.btn_bar_next.setText(tr(L, "btn_bar_next"))
-        self.btn_play.setText(tr(L, "btn_stop") if (self.transport and self.transport.is_playing) else tr(L, "btn_play"))
-        self.hdr_loop.setText(tr(L, "sec_loop"))
-        self.btn_whole.setText(tr(L, "btn_whole"))
+
+        # Открыть / Демо
+        self.btn_open_menu.setText(self._safe_tr("open_tab", "Открыть таб…", "Open tab…"))
+        self.btn_open_menu.setIcon(icon("folder-open", "#ffffff", 16))
+        self.btn_open_menu.setIconSize(QSize(16, 16))
+
+        self.btn_demos.setText(self._safe_tr("demos", "Демо", "Demos"))
+        self.btn_demos.setIcon(icon("music", "#f5eee6", 16))
+        self.btn_demos.setIconSize(QSize(16, 16))
+
+        self.lbl_track.setText(self._safe_tr("track_lbl", "Партия:", "Track:"))
+        self.lbl_track_b.setText("Партия Б:" if L == "ru" else "Track B:")
+
+        # Меню ⋯
+        self.btn_main_menu.setToolTip("Меню настроек и режимов" if L == "ru" else "Settings & modes menu")
+
+        # Навигация
+        self.hdr_nav.setText(self._safe_tr("sec_nav", "НАВИГАЦИЯ И СТАРТ", "NAVIGATION & START"))
+        self.btn_bar_prev.setText(self._safe_tr("btn_bar_prev", "Такт", "Bar"))
+        self.btn_bar_next.setText(self._safe_tr("btn_bar_next", "Такт", "Bar"))
+        self._set_play_button_visual(bool(self.transport and self.transport.is_playing))
+
+        # Петля
+        self.hdr_loop.setText(self._safe_tr("sec_loop", "ПЕТЛЯ A – B И ТРЕНИРОВКА", "LOOP A–B & PRACTICE"))
+        self.btn_whole.setText(self._safe_tr("btn_whole", "Весь трек", "Whole track"))
+
         streak = getattr(self.transport, "clean_passes_streak", 0) if self.transport else 0
-        self.btn_clean_pass.setText(f"{tr(L, 'btn_clean')} ({streak}/2)")
-        self.btn_practice_menu.setText("🎯 Тренировка ▾" if L == "ru" else "🎯 Practice ▾")
-        self.hdr_tempo.setText(tr(L, "sec_tempo"))
-        self.btn_orig.setText(tr(L, "btn_orig"))
-        self.btn_audio_menu.setText("🎚 Звук и метроном ▾" if L == "ru" else "🎚 Mix & Metro ▾")
-        self.pos_lbl.setText(tr(L, "ready_hint"))
+        clean_txt = self._safe_tr("btn_clean", "Чисто", "Clean")
+        self.btn_clean_pass.setText(f"{clean_txt} ({streak}/2)")
+        self.btn_clean_pass.setIcon(icon("check-circle", "#a7f3d0", 15))
+        self.btn_clean_pass.setIconSize(QSize(15, 15))
+
+        practice_txt = tr(L, "practice_menu")
+        if not practice_txt or practice_txt == "practice_menu" or "practice_menu" in practice_txt:
+            practice_txt = "Тренировка ▾" if L == "ru" else "Practice ▾"
+        self.btn_practice_menu.setText(self._clean_btn_text(practice_txt))
+        self.btn_practice_menu.setIcon(icon("target", "#f5eee6", 15))
+        self.btn_practice_menu.setIconSize(QSize(15, 15))
+
+        # Темп
+        self.hdr_tempo.setText(self._safe_tr("sec_tempo", "ТЕМП И БАЛАНС", "TEMPO & BALANCE"))
+        self.btn_orig.setText(self._safe_tr("btn_orig", "Ориг.", "Orig."))
+        self.btn_orig.setIcon(icon("rotate-ccw", "#f5eee6", 15))
+        self.btn_orig.setIconSize(QSize(15, 15))
+
+        audio_txt = tr(L, "audio_menu")
+        if not audio_txt or audio_txt == "audio_menu" or "audio_menu" in audio_txt:
+            audio_txt = "Звук и метроном ▾" if L == "ru" else "Mix & Metro ▾"
+        self.btn_audio_menu.setText(self._clean_btn_text(audio_txt))
+        self.btn_audio_menu.setIcon(icon("sliders", "#f5eee6", 15))
+        self.btn_audio_menu.setIconSize(QSize(15, 15))
+
+        self.pos_lbl.setText(self._safe_tr("ready_hint", "Готово", "Ready"))
         self._refresh_resume_button()
         self._sync_minimap_loop_visuals()
         self._update_mix_summary()
+        self._update_speed_label()
+        self._update_speed_tooltip()
+        self._update_guitar_hud_idle()
+
+        self.btn_zoom_out.setToolTip("Уменьшить масштаб" if L == "ru" else "Zoom out")
+        self.btn_zoom_in.setToolTip("Увеличить масштаб" if L == "ru" else "Zoom in")
+        self.btn_auto_zoom.setToolTip(
+            "Авто-масштаб (впереди ~5 сек)" if L == "ru" else "Auto zoom (~5s ahead)"
+        )
+
+        if self.guitar_mode:
+            if self.current_exercise and self.current_exercise.note:
+                self.hud_hint_lbl.setText(f"Note: {self.current_exercise.note}")
+            else:
+                self.hud_hint_lbl.setText(
+                    "Esc — пауза · Space — старт/стоп · M — метка"
+                    if L == "ru"
+                    else "Esc — pause · Space — play/stop · M — mark"
+                )
 
     def _update_mix_summary(self) -> None:
         L = self.lang
         mix_keys = ("mix_full", "mix_guide", "mix_minus")
         metro_keys = ("metro_all", "metro_bar1", "metro_off")
-        lp_txt = f" · {tr(L, 'chk_lp')}" if self.listen_play_mode else ""
-        self.mix_summary_lbl.setText(f"{tr(L, mix_keys[self.track_mix_mode])} · {tr(L, metro_keys[self.metro_mode_idx])}{lp_txt}")
+        lp_txt = f" · {self._safe_tr('chk_lp', 'Listen→Play', 'Listen→Play')}" if self.listen_play_mode else ""
+        if self.sync_offset_ms != 0:
+            if L == "ru":
+                sync_txt = f" · сдвиг {self.sync_offset_ms:+d} мс"
+            else:
+                sync_txt = f" · sync {self.sync_offset_ms:+d} ms"
+        else:
+            sync_txt = ""
+        mix_fb = ("Партия слышна", "Гид", "Минус")
+        met_fb = ("Метро: Все доли", "Метро: 1-я доля", "Метро: Выкл")
+        idx_mix = self.track_mix_mode % 3
+        idx_met = self.metro_mode_idx % 3
+        mix_txt = self._safe_tr(mix_keys[idx_mix], mix_fb[idx_mix], mix_fb[idx_mix])
+        met_txt = self._safe_tr(metro_keys[idx_met], met_fb[idx_met], met_fb[idx_met])
+        self.status_info_lbl.setText(f"{mix_txt} · {met_txt}{lp_txt}{sync_txt}")
+
+    # --- Главное меню ⋯ ---
+
+    def _on_show_main_menu(self) -> None:
+        L = self.lang
+        menu = QMenu(self)
+
+        a_guitar = menu.addAction(
+            icon("guitar", "#ede9fe" if self.guitar_mode else "#f5eee6", 16),
+            self._safe_tr("guitar_mode", "За гитарой (G)", "Guitar Mode (G)"),
+        )
+        a_guitar.setCheckable(True)
+        a_guitar.setChecked(self.guitar_mode)
+        a_guitar.triggered.connect(lambda checked: self.btn_guitar_mode.setChecked(checked))
+
+        menu.addSeparator()
+
+        a_mixer = menu.addAction(
+            icon("sliders", "#f5eee6", 16),
+            self._safe_tr("btn_mixer", "Микшер", "Mixer"),
+        )
+        a_mixer.setCheckable(True)
+        a_mixer.setChecked(self.mixer_panel.isVisible())
+        a_mixer.toggled.connect(self.mixer_panel.setVisible)
+
+        a_settings = menu.addAction(
+            icon("settings", "#f5eee6", 16),
+            "Звук и SoundFont…" if L == "ru" else "Audio & SoundFont…",
+        )
+        a_settings.triggered.connect(self._on_open_settings)
+
+        a_lang = menu.addAction(
+            icon("languages", "#f5eee6", 16),
+            f"Язык: {'RU → EN' if L == 'ru' else 'EN → RU'}" if L == "ru" else f"Language: {'EN → RU' if L == 'en' else 'RU → EN'}",
+        )
+        a_lang.triggered.connect(self._on_toggle_language)
+
+        menu.addSeparator()
+
+        a_donate = menu.addAction(
+            icon("heart", "#fb7185", 16),
+            self._safe_tr("donate", "Поддержать проект", "Support project"),
+        )
+        a_donate.triggered.connect(self._on_open_donate_dialog)
+
+        menu.exec(self.btn_main_menu.mapToGlobal(self.btn_main_menu.rect().bottomLeft()))
+
+    # --- Меню ---
 
     def _on_show_open_menu(self) -> None:
         L = self.lang
         menu = QMenu(self)
-        a_tab = menu.addAction(tr(L, "open_tab"))
+        a_tab = menu.addAction(icon("folder-open", "#f5eee6", 16), self._safe_tr("open_tab", "Открыть таб…", "Open tab…"))
         a_tab.triggered.connect(self._on_open_tab)
-        a_gsp = menu.addAction("📥 Открыть .gsp…" if L == "ru" else "📥 Open .gsp…")
+        a_gsp = menu.addAction(icon("download", "#f5eee6", 16), "Открыть .gsp…" if L == "ru" else "Open .gsp…")
         a_gsp.triggered.connect(self._on_import_gsp)
         items = self.ex_store.list_exercises()
         if items:
             menu.addSeparator()
-            sub = menu.addMenu(f"{tr(L, 'ex_list')} ({len(items)})")
+            ex_fb = "Упражнения" if L == "ru" else "Exercises"
+            sub = menu.addMenu(icon("music", "#f5eee6", 16), f"{self._safe_tr('ex_list', ex_fb, ex_fb)} ({len(items)})")
             for ex in items:
-                act = sub.addAction(f"🎸 {ex.title} · {ex.local_bpm}/{ex.song_bpm} BPM")
+                act = sub.addAction(f"{ex.title} · {ex.local_bpm}/{ex.song_bpm} BPM")
                 act.triggered.connect(lambda _=False, target=ex: self._load_exercise_entity(target))
             if self.current_exercise is not None:
                 sub.addSeparator()
-                del_act = sub.addAction(f"🗑 Удалить «{self.current_exercise.title}»" if L == "ru" else f"🗑 Delete «{self.current_exercise.title}»")
+                del_act = sub.addAction(
+                    icon("trash", "#fca5a5", 16),
+                    f"Удалить «{self.current_exercise.title}»"
+                    if L == "ru"
+                    else f"Delete «{self.current_exercise.title}»",
+                )
                 del_act.triggered.connect(self._on_delete_current_exercise)
         menu.exec(self.btn_open_menu.mapToGlobal(self.btn_open_menu.rect().bottomLeft()))
 
     def _on_show_practice_menu(self) -> None:
         L = self.lang
         menu = QMenu(self)
-        a_lead = menu.addAction(tr(L, "chk_leadin"))
+        a_lead = menu.addAction(self._safe_tr("chk_leadin", "С предотсчётом", "Lead-in bar"))
         a_lead.setCheckable(True)
         a_lead.setChecked(self.lead_in_bars > 0)
         a_lead.toggled.connect(self._on_leadin_toggled)
         menu.addSeparator()
-        a_retry = menu.addAction(tr(L, "btn_retry"))
+        a_retry = menu.addAction(icon("rotate-ccw", "#f5eee6", 16), self._safe_tr("btn_retry", "Заново", "Retry"))
         a_retry.triggered.connect(self._on_retry_pass)
-        a_mark = menu.addAction(tr(L, "btn_mark"))
+        a_mark = menu.addAction(icon("flag", "#fbbf24", 16), self._safe_tr("btn_mark", "Сложное место", "Mark hard spot"))
         a_mark.triggered.connect(self._on_mark_hard_spot)
         menu.addSeparator()
-        a_save = menu.addAction(tr(L, "btn_save"))
+        a_save = menu.addAction(icon("download", "#f5eee6", 16), self._safe_tr("btn_save", "Сохранить", "Save"))
         a_save.triggered.connect(self._on_save_exercise)
         if self.current_exercise is not None:
-            a_new = menu.addAction("➕ Сохранить как новое…" if L == "ru" else "➕ Save as new…")
+            a_new = menu.addAction(
+                icon("plus", "#f5eee6", 16),
+                "Сохранить как новое…" if L == "ru" else "Save as new…",
+            )
             a_new.triggered.connect(self._on_save_as_new_exercise)
-        a_exp = menu.addAction("📤 Экспорт .gsp" if L == "ru" else "📤 Export .gsp")
+        a_exp = menu.addAction(
+            icon("upload", "#f5eee6", 16),
+            "Экспорт .gsp" if L == "ru" else "Export .gsp",
+        )
         a_exp.triggered.connect(self._on_export_gsp)
         menu.exec(self.btn_practice_menu.mapToGlobal(self.btn_practice_menu.rect().bottomLeft()))
+
     def _on_show_audio_menu(self) -> None:
         L = self.lang
         menu = QMenu(self)
         mix_keys = ("mix_full", "mix_guide", "mix_minus")
-        a_mix = menu.addAction(tr(L, mix_keys[self.track_mix_mode]))
+        mix_fb = ("Партия слышна", "Гид", "Минус")
+        idx_mix = self.track_mix_mode % 3
+        a_mix = menu.addAction(
+            icon("volume", "#f5eee6", 16),
+            self._safe_tr(mix_keys[idx_mix], mix_fb[idx_mix], mix_fb[idx_mix]),
+        )
         a_mix.triggered.connect(self._on_cycle_mix_mode)
 
-        a_lp = menu.addAction(tr(L, "chk_lp"))
+        a_lp = menu.addAction(self._safe_tr("chk_lp", "Режим «Послушать → Сыграть»", "Listen → Play mode"))
         a_lp.setCheckable(True)
         a_lp.setChecked(self.listen_play_mode)
         a_lp.toggled.connect(self._on_listen_play_toggled)
 
-        a_mixer = menu.addAction(tr(L, "btn_mixer"))
+        mixer_fb = "Микшер" if L == "ru" else "Mixer"
+        a_mixer = menu.addAction(icon("sliders", "#f5eee6", 16), self._safe_tr("btn_mixer", mixer_fb, mixer_fb))
         a_mixer.setCheckable(True)
         a_mixer.setChecked(self.mixer_panel.isVisible())
         a_mixer.toggled.connect(self.mixer_panel.setVisible)
 
         menu.addSeparator()
         metro_keys = ("metro_all", "metro_bar1", "metro_off")
-        a_metro = menu.addAction(tr(L, metro_keys[self.metro_mode_idx]))
+        met_fb = ("Метр: Все доли", "Метр: 1-я доля", "Метр: Выкл")
+        idx_met = self.metro_mode_idx % 3
+        a_metro = menu.addAction(
+            icon("timer", "#f5eee6", 16),
+            self._safe_tr(metro_keys[idx_met], met_fb[idx_met], met_fb[idx_met]),
+        )
         a_metro.triggered.connect(self._on_cycle_metro_mode)
 
-        a_pre = menu.addAction(tr(L, "chk_preroll"))
+        a_pre = menu.addAction(self._safe_tr("chk_preroll", "Отсчёт перед стартом", "Pre-roll before start"))
         a_pre.setCheckable(True)
         a_pre.setChecked(self.preroll_enabled)
         a_pre.toggled.connect(self._on_preroll_toggled)
@@ -535,7 +1120,10 @@ class MainWindow(QMainWindow):
         w_box = QWidget()
         wl = QHBoxLayout(w_box)
         wl.setContentsMargins(14, 4, 14, 4)
-        wl.addWidget(QLabel("🔊 Metro:"))
+        vol_icon = QLabel()
+        vol_icon.setPixmap(icon("volume", "#f5eee6", 15).pixmap(15, 15))
+        wl.addWidget(vol_icon)
+        wl.addWidget(QLabel("Metro:" if L == "en" else "Метр:"))
         sld = QSlider(Qt.Horizontal)
         sld.setRange(0, 130)
         sld.setValue(self.metro_vol_val)
@@ -544,6 +1132,57 @@ class MainWindow(QMainWindow):
         wl.addWidget(sld)
         wa.setDefaultWidget(w_box)
         menu.addAction(wa)
+
+        hint_act = menu.addAction(
+            icon("lightbulb", "#fbbf24", 15),
+            "Петля ≤20 сек → тон сохраняется"
+            if L == "ru"
+            else "Loop ≤20s → pitch preserved",
+        )
+        hint_act.setEnabled(False)
+
+        menu.addSeparator()
+
+        wa_sync = QWidgetAction(menu)
+        s_box = QWidget()
+        sl = QHBoxLayout(s_box)
+        sl.setContentsMargins(14, 4, 14, 4)
+        sl.setSpacing(6)
+
+        timer_icon = QLabel()
+        timer_icon.setPixmap(icon("timer", "#f5eee6", 15).pixmap(15, 15))
+        sl.addWidget(timer_icon)
+
+        lbl_sync = QLabel()
+        lbl_sync.setToolTip(
+            "Если курсор отстаёт от звука — увеличивайте.\nЕсли опережает — уменьшайте.\n"
+            "Shift+[ — минус 10 мс, Shift+] — плюс 10 мс"
+            if L == "ru"
+            else "If the cursor lags behind sound, increase.\nIf it leads, decrease.\n"
+                 "Shift+[ — minus 10 ms, Shift+] — plus 10 ms"
+        )
+        sl.addWidget(lbl_sync)
+
+        def _refresh_sync_label() -> None:
+            if L == "ru":
+                lbl_sync.setText(f"Курсор: {self.sync_offset_ms:+d} мс")
+            else:
+                lbl_sync.setText(f"Cursor: {self.sync_offset_ms:+d} ms")
+
+        _refresh_sync_label()
+
+        for delta, text in ((-50, "-50"), (-10, "-10"), (0, "0"), (10, "+10"), (50, "+50")):
+            b = QPushButton(text)
+            b.setFocusPolicy(Qt.NoFocus)
+            if delta == 0:
+                b.clicked.connect(lambda _=False: (self._set_sync_offset(0), _refresh_sync_label()))
+            else:
+                b.clicked.connect(lambda _=False, d=delta: (self._change_sync_offset(d), _refresh_sync_label()))
+            sl.addWidget(b)
+
+        wa_sync.setDefaultWidget(s_box)
+        menu.addAction(wa_sync)
+
         menu.exec(self.btn_audio_menu.mapToGlobal(self.btn_audio_menu.rect().bottomLeft()))
 
     def _on_preroll_toggled(self, checked: bool) -> None:
@@ -556,14 +1195,45 @@ class MainWindow(QMainWindow):
         self.guitar_hud.setVisible(active)
         if active:
             self.mixer_panel.setVisible(False)
-            self._change_zoom(15)
+            self.scrolltrack.set_auto_zoom_seconds(7.0)
+            self.scrolltrack_b.setVisible(False)
+            self.scrolltrack.setMinimumHeight(340)
             if self.current_exercise and self.current_exercise.note:
-                self.hud_hint_lbl.setText(f"📝 {self.current_exercise.note}")
+                self.hud_hint_lbl.setText(f"Note: {self.current_exercise.note}")
             else:
-                self.hud_hint_lbl.setText("Esc — pause · Space — play/stop · M — mark" if self.lang == "en" else "Esc — пауза · Space — старт/стоп · M — метка")
+                self.hud_hint_lbl.setText(
+                    "Esc — пауза · Space — старт/стоп · M — метка"
+                    if self.lang == "ru"
+                    else "Esc — pause · Space — play/stop · M — mark"
+                )
+            self._update_guitar_hud_idle()
         else:
-            self._change_zoom(-15)
+            self.scrolltrack.set_auto_zoom_seconds(5.0)
+            self.scrolltrack_b.setVisible(self.active_track_b_idx is not None)
+            if self.active_track_b_idx is not None:
+                self.scrolltrack.setMinimumHeight(210)
+                self.scrolltrack_b.setMinimumHeight(210)
+            else:
+                self.scrolltrack.setMinimumHeight(340)
         self._render_at_segment(self.current_seg_idx, preview_sound=False)
+
+    # --- Синхронизация курсора ---
+
+    def _set_sync_offset(self, ms: int) -> None:
+        self.sync_offset_ms = max(-300, min(300, int(ms)))
+        if self.transport is not None:
+            self.transport.set_sync_offset_ms(self.sync_offset_ms)
+        self.storage.save_sync_offset_ms(self.sync_offset_ms)
+        if self.lang == "ru":
+            self.pos_lbl.setText(f"Синхронизация курсора: {self.sync_offset_ms:+d} мс")
+        else:
+            self.pos_lbl.setText(f"Cursor sync: {self.sync_offset_ms:+d} ms")
+        self._update_mix_summary()
+
+    def _change_sync_offset(self, delta: int) -> None:
+        self._set_sync_offset(self.sync_offset_ms + int(delta))
+
+    # --- Упражнения ---
 
     def _refresh_resume_button(self) -> None:
         items = self.ex_store.list_exercises()
@@ -572,9 +1242,13 @@ class MainWindow(QMainWindow):
             return
         latest = items[0]
         short_name = latest.title if len(latest.title) <= 16 else (latest.title[:14] + "…")
-        self.btn_resume.setText(f"{tr(self.lang, 'resume_prefix')}: {short_name} ({latest.local_bpm} BPM)")
-        self.btn_resume.setMaximumWidth(270)
+        prefix = self._safe_tr("resume_prefix", "Продолжить", "Resume")
+        self.btn_resume.setText(f"{prefix}: {short_name} ({latest.local_bpm} BPM)")
+        self.btn_resume.setIcon(icon("play", "#a7f3d0", 14))
+        self.btn_resume.setIconSize(QSize(14, 14))
+        self.btn_resume.setMaximumWidth(250)
         self.btn_resume.setVisible(True)
+
     def _on_resume_latest(self) -> None:
         latest = self.ex_store.get_latest_exercise()
         if latest is not None:
@@ -598,27 +1272,49 @@ class MainWindow(QMainWindow):
             s_idx = next((i for i, s in enumerate(self.segments) if s.get("measure_idx", 0) >= self.loop_m_start), 0)
             e_idx = next((i for i, s in enumerate(self.segments) if s.get("measure_idx", 0) > self.loop_m_end), len(self.segments) - 1)
             s_beat = self.beat_offsets[s_idx]
-            e_beat = self.beat_offsets[e_idx] + self.segments[e_idx]["duration"]
+            last_seg = self.segments[e_idx]
+            e_beat = self.beat_offsets[e_idx] + last_seg.get("step_beats", last_seg["duration"])
         modes = ("full", "guide", "minus")
         ex_id = self.current_exercise.id if self.current_exercise else ""
         return Exercise(
-            id=ex_id, title=title, source_path=self.current_tab_path,
-            source_sha256=compute_file_sha256(self.current_tab_path),
-            track_index=self.active_track_idx, pass_index=0,
-            loop_start_beat=s_beat, loop_end_beat=e_beat,
-            local_bpm=self.target_bpm, song_bpm=self.song_bpm,
-            lead_in_bars=self.lead_in_bars, part_mode=modes[self.track_mix_mode], note=note,
+            id=ex_id,
+            title=title,
+            source_path=self.current_tab_path,
+            source_sha256=_sha256_file(self.current_tab_path),
+            track_index=self.active_track_idx,
+            pass_index=0,
+            loop_start_beat=s_beat,
+            loop_end_beat=e_beat,
+            local_bpm=self.target_bpm,
+            song_bpm=self.song_bpm,
+            lead_in_bars=self.lead_in_bars,
+            part_mode=modes[self.track_mix_mode],
+            note=note,
         )
 
     def _on_save_exercise(self) -> None:
         if self.song_handle is None or not self.current_tab_path:
             return
-        default_title = self.current_exercise.title if self.current_exercise else f"{self.title_lbl.text()} · {self.loop_m_start + 1}–{self.loop_m_end + 1}"
-        title, ok = QInputDialog.getText(self, tr(self.lang, "btn_save"), "Title / Название:", text=default_title)
+        default_title = (
+            self.current_exercise.title
+            if self.current_exercise
+            else f"{self.title_lbl.text()} · {self.loop_m_start + 1}–{self.loop_m_end + 1}"
+        )
+        title, ok = QInputDialog.getText(
+            self,
+            self._safe_tr("btn_save", "Сохранить", "Save"),
+            "Название:" if self.lang == "ru" else "Title:",
+            text=default_title,
+        )
         if not ok or not title.strip():
             return
         old_note = self.current_exercise.note if self.current_exercise else ""
-        note, _ = QInputDialog.getText(self, "Note / Заметка", "Note / На что обратить внимание:", text=old_note)
+        note, _ = QInputDialog.getText(
+            self,
+            "Заметка" if self.lang == "ru" else "Note",
+            "На что обратить внимание:" if self.lang == "ru" else "What to focus on:",
+            text=old_note,
+        )
         ex = self._build_current_exercise(title.strip(), note.strip())
         self.current_exercise = self.ex_store.save_exercise(ex)
         self._refresh_resume_button()
@@ -643,24 +1339,39 @@ class MainWindow(QMainWindow):
         ok, reason = self.ex_store.verify_source(ex)
         src_path = ex.source_path
         if not ok:
-            if QMessageBox.question(self, "Source check", f"{reason}\nLocate tab file manually?") != QMessageBox.Yes:
+            if QMessageBox.question(
+                self,
+                "Source check",
+                f"{reason}\nLocate tab file manually?",
+            ) != QMessageBox.Yes:
                 return
             picked, _ = QFileDialog.getOpenFileName(self, "Select tab", "", SUPPORTED_FILTER)
             if not picked:
                 return
             src_path = picked
         self._open_tab_path(src_path, keep_exercise=ex)
+
+    # --- Открытие таба ---
+
     def _open_tab_path(self, path: str, keep_exercise: Exercise | None = None) -> None:
         if self.transport and self.transport.is_playing:
             self._stop_playback()
         try:
             self.song_handle = open_gp_file(path, sample_rate=self.audio_out.sample_rate)
             self.current_tab_path = path
+            self._current_tab_sha256 = compute_file_sha256(path)
             self.current_exercise = keep_exercise
-            self.transport = Transport(self.song_handle, self.audio_out, self.synth, song_ref=os.path.basename(path))
+            self._pending_play = False
+            self._step_mode_active = False
+            self._pitch_hint_shown = False
+            self.transport = Transport(
+                self.song_handle, self.audio_out, self.synth, song_ref=os.path.basename(path)
+            )
+            self.transport.set_sync_offset_ms(self.sync_offset_ms)
             song = self.song_handle.get_song()
+            self._apply_tab_edits(song)
             if song.import_warnings:
-                self.warn_lbl.setText("⚠️ " + " · ".join(song.import_warnings))
+                self.warn_lbl.setText("Внимание: " + " · ".join(song.import_warnings))
                 self.warn_banner.setVisible(True)
             else:
                 self.warn_banner.setVisible(False)
@@ -670,8 +1381,14 @@ class MainWindow(QMainWindow):
             self._bind_song_to_ui()
 
             if keep_exercise is not None and self.beat_offsets:
-                s_idx = min(range(len(self.beat_offsets)), key=lambda i: abs(self.beat_offsets[i] - keep_exercise.loop_start_beat))
-                e_idx = min(range(len(self.beat_offsets)), key=lambda i: abs(self.beat_offsets[i] - keep_exercise.loop_end_beat))
+                s_idx = min(
+                    range(len(self.beat_offsets)),
+                    key=lambda i: abs(self.beat_offsets[i] - keep_exercise.loop_start_beat),
+                )
+                e_idx = min(
+                    range(len(self.beat_offsets)),
+                    key=lambda i: abs(self.beat_offsets[i] - keep_exercise.loop_end_beat),
+                )
                 self.loop_m_start = self.segments[s_idx].get("measure_idx", 0)
                 self.loop_m_end = max(self.loop_m_start, self.segments[e_idx].get("measure_idx", 0))
                 self.loop_active = True
@@ -685,18 +1402,50 @@ class MainWindow(QMainWindow):
                 self._jump_to_segment(s_idx)
 
             def _on_tracks_done(err: str | None) -> None:
-                self._bg_status_text = f"❌ {err}" if err else tr(self.lang, "ready_hint")
+                if err:
+                    self._bg_status_text = f"Ошибка: {err}"
+                else:
+                    self._bg_status_text = self._safe_tr("ready_hint", "Готово", "Ready")
+                QTimer.singleShot(0, lambda: self.pos_lbl.setText(self._bg_status_text))
 
-            self._bg_status_text = "⏳ Loading audio…" if self.lang == "en" else "⏳ Подготовка дорожек…"
+            self._bg_status_text = "Подготовка дорожек…" if self.lang == "ru" else "Preparing tracks…"
+            self.pos_lbl.setText(self._bg_status_text)
             self.transport.prepare_tracks_async(on_ready=_on_tracks_done)
             QTimer.singleShot(250, self._poll_bg_status)
         except Exception as exc:
             QMessageBox.critical(self, "Error", str(exc))
 
     def _poll_bg_status(self) -> None:
+        if (
+            self.transport is not None
+            and getattr(self.transport, "is_rebuilding_buffer", False)
+            and not self._bg_status_text.startswith("Ошибка")
+        ):
+            self.pos_lbl.setText("Подготовка звука…" if self.lang == "ru" else "Preparing audio…")
+            QTimer.singleShot(200, self._poll_bg_status)
+            return
+
         self.pos_lbl.setText(self._bg_status_text)
-        if self.transport is not None and not self.transport.is_ready and not self._bg_status_text.startswith("❌"):
+
+        if (
+            self.transport is not None
+            and not self.transport.is_ready
+            and not self._bg_status_text.startswith("Ошибка")
+        ):
             QTimer.singleShot(250, self._poll_bg_status)
+            return
+
+        if getattr(self, "_pending_play", False):
+            self._pending_play = False
+            if (
+                self.transport is not None
+                and not self.transport.is_playing
+                and self.transport.is_ready
+                and not getattr(self.transport, "is_rebuilding_buffer", False)
+            ):
+                self._on_toggle_play()
+
+    # --- Микшер и режимы ---
 
     def _on_mixer_channel_changed(self, track_idx: int, volume: float, muted: bool, solo: bool) -> None:
         if self.transport is not None:
@@ -723,11 +1472,14 @@ class MainWindow(QMainWindow):
         modes = ("all", "bar1", "off")
         if self.transport is not None:
             self.transport.set_metro_settings(modes[self.metro_mode_idx], val / 100.0)
+
     def _apply_mix_mode_to_track(self) -> None:
         gains = (1.0, 0.30, 0.0)
         self._update_mix_summary()
         if self.transport is not None:
             self.transport.set_target_gain(gains[self.track_mix_mode])
+
+    # --- Применение настроек транспорта ---
 
     def _apply_transport_settings(self) -> None:
         if self.transport is None or self.song_handle is None:
@@ -741,11 +1493,25 @@ class MainWindow(QMainWindow):
             loop = self.transport.set_loop_measures(eff_start, self.loop_m_end, speed_factor=spd)
             loop.pre_roll_clicks = pre_clicks
         else:
-            self.transport.loop = LoopRegion(0, song.total_samples(), speed_factor=spd, ramp_step=0.05, pre_roll_clicks=pre_clicks)
+            total = song.total_samples()
+            old_loop = self.transport.loop
+            was_same_whole = (
+                old_loop is not None
+                and old_loop.start_sample == 0
+                and old_loop.end_sample == total
+                and abs(old_loop.speed_factor - spd) < 1e-4
+                and abs(self.transport.current_speed_factor - spd) < 1e-4
+            )
+            self.transport.loop = LoopRegion(
+                0, total, speed_factor=spd, ramp_step=0.05, pre_roll_clicks=pre_clicks
+            )
             self.transport.current_speed_factor = spd
-            self.transport._rebuild_playback_buffer_async(keep_pos=True, with_preroll=False)
+            if not was_same_whole:
+                self.transport._rebuild_playback_buffer_async(keep_pos=True, with_preroll=False)
         modes = ("all", "bar1", "off")
         self.transport.set_metro_settings(modes[self.metro_mode_idx], self.metro_vol_val / 100.0)
+        if getattr(self.transport, "is_rebuilding_buffer", False):
+            QTimer.singleShot(150, self._poll_bg_status)
 
     def _get_measure_bpm(self, measure_idx: int) -> int:
         if self.song_handle is not None:
@@ -754,13 +1520,30 @@ class MainWindow(QMainWindow):
                 return max(20, int(round(song.tracks[0].measures[measure_idx].tempo_bpm)))
         return 120
 
+    # --- Зум ---
+
     def _change_zoom(self, delta: int) -> None:
-        self.zoom_pct = max(45, min(125, self.zoom_pct + delta))
+        self.zoom_pct = max(30, min(125, self.zoom_pct + delta))
         self.scrolltrack.set_zoom(self.zoom_pct / 100.0)
+        self.scrolltrack_b.set_zoom(self.zoom_pct / 100.0)
+
+    def _on_auto_zoom(self) -> None:
+        self.scrolltrack.set_auto_zoom_enabled(True)
+        self.scrolltrack_b.set_auto_zoom_enabled(True)
+        self.scrolltrack_b.set_auto_zoom_seconds(getattr(self.scrolltrack, "_auto_zoom_seconds", 5.0))
+        self.zoom_pct = int(round(self.scrolltrack.zoom_factor * 100))
+        if self.lang == "ru":
+            self.pos_lbl.setText(f"Авто-масштаб ({self.zoom_pct}%)")
+        else:
+            self.pos_lbl.setText(f"Auto zoom ({self.zoom_pct}%)")
+
+    # --- Проверка банка ---
 
     def _check_soundfont_status(self) -> None:
         if not self.synth._has_valid_sf2():
-            self.warn_lbl.setText("ℹ️ No external .sf2 SoundFont loaded — using built-in synth (configure in Audio settings).")
+            self.warn_lbl.setText(
+                "Внешний .sf2 SoundFont не загружен — используется встроенный синтезатор (настройте в разделе Звук)."
+            )
             self.warn_banner.setVisible(True)
 
     def _on_listen_play_toggled(self, checked: bool) -> None:
@@ -773,8 +1556,14 @@ class MainWindow(QMainWindow):
     def _on_fret_preview_click(self, _st: int, _fr: int) -> None:
         if self.transport and not self.transport.is_playing and self.sample_starts:
             s0 = self.sample_starts[self.current_seg_idx]
-            dur = (self.sample_starts[self.current_seg_idx + 1] - s0) if (self.current_seg_idx + 1) < len(self.sample_starts) else 20000
+            dur = (
+                (self.sample_starts[self.current_seg_idx + 1] - s0)
+                if (self.current_seg_idx + 1) < len(self.sample_starts)
+                else 20000
+            )
             self.transport.preview_segment_notes(s0, dur)
+
+    # --- Скроллинг мышью ---
 
     def _start_scrub(self, direction: int) -> None:
         if not self.segments or not self.beat_offsets:
@@ -785,6 +1574,7 @@ class MainWindow(QMainWindow):
         self._scrub_beat = self.beat_offsets[self.current_seg_idx]
         self._scrub_last_t = time.perf_counter()
         self._scrub_timer.start()
+
     def _on_scrub_tick(self) -> None:
         if self._scrub_dir == 0 or not self.segments:
             self._scrub_timer.stop()
@@ -792,15 +1582,26 @@ class MainWindow(QMainWindow):
         now = time.perf_counter()
         dt = min(0.05, now - self._scrub_last_t)
         self._scrub_last_t = now
-        self._scrub_beat = max(0.0, min(self.total_beats, self._scrub_beat + self._scrub_dir * (self.target_bpm / 60.0) * 1.4 * dt))
+        self._scrub_beat = max(
+            0.0,
+            min(
+                self.total_beats,
+                self._scrub_beat + self._scrub_dir * (self.target_bpm / 60.0) * 1.4 * dt,
+            ),
+        )
         idx = min(range(len(self.beat_offsets)), key=lambda i: abs(self.beat_offsets[i] - self._scrub_beat))
         changed = idx != self.current_seg_idx
         self.current_seg_idx = idx
         self._sync_minimap_loop_visuals()
         self.scrolltrack.show_paused(self.target_bpm, self._scrub_beat)
+        if self.scrolltrack_b.isVisible():
+            self.scrolltrack_b.show_paused(self.target_bpm, self._scrub_beat)
         if changed:
             seg = self.segments[idx]
-            nxt = next((self.segments[j]["pos"] for j in range(idx + 1, len(self.segments)) if self.segments[j]["pos"]), [])
+            nxt = next(
+                (self.segments[j]["pos"] for j in range(idx + 1, len(self.segments)) if self.segments[j]["pos"]),
+                [],
+            )
             self.fretboard.render(seg["pos"], preview=nxt, techs=seg.get("tech", {}))
 
     def _stop_scrub(self) -> None:
@@ -808,6 +1609,8 @@ class MainWindow(QMainWindow):
         self._scrub_timer.stop()
         if self.transport is not None and self.sample_starts:
             self.transport.seek_to_sample(self.sample_starts[self.current_seg_idx])
+
+    # --- Настройки ---
 
     def _on_open_settings(self) -> None:
         dlg = SettingsDialog(self.storage, self.audio_cfg, parent=self)
@@ -834,6 +1637,10 @@ class MainWindow(QMainWindow):
                     if self.transport is not None:
                         self.transport.audio = self.audio_out
                         self.transport.clear_cache()
+                if self.lang == "ru":
+                    self.pos_lbl.setText("Устройство изменено — проверьте синхронизацию курсора")
+                else:
+                    self.pos_lbl.setText("Device changed — please re-check cursor sync")
 
     def _on_open_donate_dialog(self) -> None:
         import webbrowser
@@ -845,13 +1652,13 @@ class MainWindow(QMainWindow):
         msg.setTextFormat(Qt.RichText)
         msg.setTextInteractionFlags(Qt.TextBrowserInteraction)
         msg.setText(
-            "<b>Thank you for using Guitar Practice Studio!</b><br><br>"
-            "Open-source under GNU AGPL-3.0. You can support development via <b>DonatePay</b>:<br><br>"
+            "<b>Спасибо, что пользуетесь Guitar Practice Studio!</b><br><br>"
+            "Проект распространяется под GNU AGPL-3.0. Поддержать разработку можно через <b>DonatePay</b>:<br><br>"
             f"<a href='{donate_url}'>{donate_url}</a>"
         )
-        btn_open = msg.addButton("🌐 Open DonatePay", QMessageBox.AcceptRole)
-        btn_copy = msg.addButton("📋 Copy URL", QMessageBox.ActionRole)
-        msg.addButton("Close", QMessageBox.RejectRole)
+        btn_open = msg.addButton("Открыть DonatePay", QMessageBox.AcceptRole)
+        btn_copy = msg.addButton("Скопировать URL", QMessageBox.ActionRole)
+        msg.addButton("Закрыть", QMessageBox.RejectRole)
         msg.exec()
 
         clicked = msg.clickedButton()
@@ -860,11 +1667,13 @@ class MainWindow(QMainWindow):
                 QDesktopServices.openUrl(QUrl(donate_url))
         elif clicked == btn_copy:
             QApplication.clipboard().setText(donate_url)
-            self.pos_lbl.setText(f"📋 Copied: {donate_url}")
+            self.pos_lbl.setText(f"Скопировано: {donate_url}")
 
     def _on_open_tab(self) -> None:
         start_dir = self.storage.get_default_tabs_dir()
-        path, _ = QFileDialog.getOpenFileName(self, tr(self.lang, "open_tab"), start_dir, SUPPORTED_FILTER)
+        path, _ = QFileDialog.getOpenFileName(
+            self, self._safe_tr("open_tab", "Открыть таб…", "Open tab…"), start_dir, SUPPORTED_FILTER
+        )
         if path:
             self.storage.set_default_tabs_dir(os.path.dirname(path))
             self._open_tab_path(path, keep_exercise=None)
@@ -874,8 +1683,8 @@ class MainWindow(QMainWindow):
         submenus: dict[str, QMenu] = {}
         for demo_id, category, title, bpm in DEMO_CATALOG:
             if category not in submenus:
-                submenus[category] = menu.addMenu(f"📂 {category}")
-            act = submenus[category].addAction(f"🎸 {title} ({int(bpm)} BPM)")
+                submenus[category] = menu.addMenu(icon("music", "#f5eee6", 15), category)
+            act = submenus[category].addAction(f"{title} ({int(bpm)} BPM)")
             act.triggered.connect(lambda _=False, did=demo_id: self._load_builtin_demo(did))
         menu.exec(self.btn_demos.mapToGlobal(self.btn_demos.rect().bottomLeft()))
 
@@ -884,16 +1693,25 @@ class MainWindow(QMainWindow):
             self._stop_playback()
         self.song_handle = create_builtin_demo_handle(demo_id, sample_rate=self.audio_out.sample_rate)
         self.current_tab_path = ""
+        self._current_tab_sha256 = ""
         self.current_exercise = None
-        self.transport = Transport(self.song_handle, self.audio_out, self.synth, song_ref=f"demo_{demo_id}")
+        self._pending_play = False
+        self._step_mode_active = False
+        self._pitch_hint_shown = False
+        self.transport = Transport(
+            self.song_handle, self.audio_out, self.synth, song_ref=f"demo_{demo_id}"
+        )
+        self.transport.set_sync_offset_ms(self.sync_offset_ms)
         song = self.song_handle.get_song()
         self.mixer_panel.set_tracks(song.tracks)
         self.active_track_idx = 0
         self.current_seg_idx = 0
         self._bind_song_to_ui()
-        self._bg_status_text = tr(self.lang, "ready_hint")
+        self._bg_status_text = self._safe_tr("ready_hint", "Готово", "Ready")
         self.transport.prepare_tracks_async(on_ready=lambda _err: None)
         QTimer.singleShot(250, self._poll_bg_status)
+
+    # --- Привязка песни к UI ---
 
     def _bind_song_to_ui(self) -> None:
         if self.song_handle is None:
@@ -910,9 +1728,70 @@ class MainWindow(QMainWindow):
         self.active_track_idx = min(self.active_track_idx, max(0, len(song.tracks) - 1))
         self.track_combo.setCurrentIndex(self.active_track_idx)
         self.track_combo.blockSignals(False)
+
+        self.track_b_combo.blockSignals(True)
+        self.track_b_combo.clear()
+        self.track_b_combo.addItem("— Нет —" if self.lang == "ru" else "— None —", -1)
+        for tr_obj in song.tracks:
+            self.track_b_combo.addItem(f"{tr_obj.index + 1}. {tr_obj.name}", tr_obj.index)
+        self._pick_default_track_b(song)
+        self.track_b_combo.blockSignals(False)
+
         self._update_speed_label()
         self._refresh_track_view()
         self._apply_transport_settings()
+        self._update_guitar_hud_idle()
+
+    def _pick_default_track_b(self, song) -> None:
+        if len(song.tracks) < 2:
+            self.active_track_b_idx = None
+            self.track_b_combo.setCurrentIndex(0)
+            return
+        role_a = (
+            song.tracks[self.active_track_idx].instrument_role
+            if 0 <= self.active_track_idx < len(song.tracks)
+            else ""
+        )
+        chosen = None
+        if role_a == "drums":
+            for t in song.tracks:
+                if t.index != self.active_track_idx and t.instrument_role != "drums":
+                    chosen = t.index
+                    break
+        else:
+            for t in song.tracks:
+                if t.instrument_role == "drums":
+                    chosen = t.index
+                    break
+            if chosen is None:
+                for t in song.tracks:
+                    if t.index != self.active_track_idx and t.instrument_role == "bass":
+                        chosen = t.index
+                        break
+            if chosen is None:
+                chosen = next((t.index for t in song.tracks if t.index != self.active_track_idx), None)
+        if chosen is None:
+            self.active_track_b_idx = None
+            self.track_b_combo.setCurrentIndex(0)
+        else:
+            self.active_track_b_idx = chosen
+            pos = self.track_b_combo.findData(chosen)
+            self.track_b_combo.setCurrentIndex(pos if pos >= 0 else 0)
+
+    def _on_track_b_changed(self, combo_idx: int) -> None:
+        if self.song_handle is None:
+            return
+        val = self.track_b_combo.itemData(combo_idx)
+        new_idx = int(val) if (val is not None and int(val) >= 0) else None
+        if new_idx is not None and new_idx == self.active_track_idx:
+            new_idx = None
+            self.track_b_combo.blockSignals(True)
+            self.track_b_combo.setCurrentIndex(0)
+            self.track_b_combo.blockSignals(False)
+        self.active_track_b_idx = new_idx
+        self._refresh_track_b_view()
+
+    # --- Обновление дорожек ---
 
     def _refresh_track_view(self) -> None:
         if self.song_handle is None:
@@ -922,21 +1801,256 @@ class MainWindow(QMainWindow):
             return
         tr_obj = song.tracks[self.active_track_idx]
         self.segments, self.beat_offsets, self.sample_starts = track_to_view_segments(song, tr_obj)
-        self.total_beats = (self.beat_offsets[-1] + self.segments[-1]["duration"]) if self.segments else 0.0
+        if self.segments:
+            last_seg = self.segments[-1]
+            self.total_beats = self.beat_offsets[-1] + last_seg.get("step_beats", last_seg["duration"])
+        else:
+            self.total_beats = 0.0
         self.minimap.set_song_data(self.segments)
-        self.scrolltrack.set_window([(self.beat_offsets[i], s["pos"], s["duration"], "") for i, s in enumerate(self.segments)])
+        if tr_obj.instrument_role == "drums":
+            self.scrolltrack.set_string_labels(["1 BD", "2 SD", "3 HH", "4 OH", "5 T1", "6 T2"])
+        else:
+            self.scrolltrack.set_string_labels(["1 E", "2 B", "3 G", "4 D", "5 A", "6 E"])
+        self.scrolltrack.set_window([
+            (self.beat_offsets[i], s["pos"], s["duration"], s.get("tech", {}))
+            for i, s in enumerate(self.segments)
+        ])
+        self.scrolltrack.set_auto_zoom_enabled(True)
+        self.zoom_pct = int(round(self.scrolltrack.zoom_factor * 100))
         self._render_at_segment(min(self.current_seg_idx, max(0, len(self.segments) - 1)))
-    def _sync_minimap_loop_visuals(self) -> None:
-        if not self.segments:
+        self._refresh_track_b_view()
+        self._sync_minimap_loop_visuals()
+
+    def _apply_tab_edits(self, song) -> None:
+        if not self.current_tab_path:
             return
+        edits = self.tab_edit_store.load(self.current_tab_path)
+        if not edits:
+            return
+
+        applied = 0
+        skipped_sha = 0
+        skipped_other = 0
+
+        for e in edits:
+            if e.source_sha256 and e.source_sha256 != self._current_tab_sha256:
+                skipped_sha += 1
+                continue
+            try:
+                if not (0 <= e.track < len(song.tracks)):
+                    skipped_other += 1
+                    continue
+                tr = song.tracks[e.track]
+                if not (0 <= e.measure < len(tr.measures)):
+                    skipped_other += 1
+                    continue
+                m = tr.measures[e.measure]
+                if not (0 <= e.beat < len(m.beats)):
+                    skipped_other += 1
+                    continue
+                b = m.beats[e.beat]
+                if not (0 <= e.note < len(b.notes)):
+                    skipped_other += 1
+                    continue
+                n = b.notes[e.note]
+
+                if int(n.string) != e.orig_string or int(n.fret) != e.orig_fret:
+                    found = None
+                    for b2 in m.beats:
+                        for n2 in b2.notes:
+                            if (
+                                int(n2.start_sample) == e.start_sample
+                                and int(n2.string) == e.orig_string
+                                and int(n2.fret) == e.orig_fret
+                            ):
+                                found = n2
+                                break
+                        if found is not None:
+                            break
+                    if found is None:
+                        skipped_other += 1
+                        continue
+                    n = found
+
+                n.string = e.new_string
+                n.fret = e.new_fret
+                applied += 1
+            except Exception:
+                skipped_other += 1
+                continue
+
+        if applied or skipped_sha or skipped_other:
+            if self.lang == "en":
+                parts = []
+                if applied:
+                    parts.append(f"applied {applied}")
+                if skipped_sha:
+                    parts.append(f"version mismatch {skipped_sha}")
+                if skipped_other:
+                    parts.append(f"not found {skipped_other}")
+                msg = "Tab edits: " + ", ".join(parts)
+            else:
+                parts = []
+                if applied:
+                    parts.append(f"применено {applied}")
+                if skipped_sha:
+                    parts.append(f"пропущено по версии {skipped_sha}")
+                if skipped_other:
+                    parts.append(f"не найдено {skipped_other}")
+                msg = "Правки нот: " + ", ".join(parts)
+            self._bg_status_text = msg
+            print(msg)
+
+    def _find_note_coords(self, song, track_idx: int, note_obj):
+        if not (0 <= track_idx < len(song.tracks)):
+            return None
+        tr = song.tracks[track_idx]
+        for mi, m in enumerate(tr.measures):
+            for bi, b in enumerate(m.beats):
+                for ni, n in enumerate(b.notes):
+                    if n is note_obj:
+                        return (track_idx, mi, bi, ni)
+        return None
+
+    def _on_edit_note_dialog(
+        self, segments_list: list, seg_idx: int, string: int, fret: int, track_idx: int | None
+    ) -> None:
+        if self.song_handle is None or track_idx is None:
+            return
+        if not (0 <= seg_idx < len(segments_list)):
+            return
+        song = self.song_handle.get_song()
+        seg = segments_list[seg_idx]
+        note_refs = seg.get("note_refs", [])
+        target_note = None
+        for n in note_refs:
+            if int(n.string) == int(string) and int(n.fret) == int(fret):
+                target_note = n
+                break
+        if target_note is None:
+            return
+        coords = self._find_note_coords(song, track_idx, target_note)
+        if coords is None:
+            return
+        ti, mi, bi, ni = coords
+
+        orig_string = int(target_note.string)
+        orig_fret = int(target_note.fret)
+        start_sample = int(target_note.start_sample)
+
+        new_string, ok1 = QInputDialog.getInt(self, "Струна", "Струна (1–6):", orig_string, 1, 6)
+        if not ok1:
+            return
+        new_fret, ok2 = QInputDialog.getInt(self, "Лад", "Лад (0–24):", orig_fret, 0, 24)
+        if not ok2:
+            return
+
+        target_note.string = new_string
+        target_note.fret = new_fret
+
+        edit = TabEdit(
+            source_sha256=self._current_tab_sha256,
+            track=ti,
+            measure=mi,
+            beat=bi,
+            note=ni,
+            orig_string=orig_string,
+            orig_fret=orig_fret,
+            new_string=new_string,
+            new_fret=new_fret,
+            start_sample=start_sample,
+        )
+        self.tab_edit_store.add(self.current_tab_path, edit)
+
+        self._refresh_track_view()
+        self._refresh_track_b_view()
+        if self.transport is not None:
+            self.transport.clear_cache()
+            QTimer.singleShot(250, self._poll_bg_status)
+        self.pos_lbl.setText(f"Нота изменена: струна {new_string}, лад {new_fret}")
+
+    def _refresh_track_b_view(self) -> None:
+        if self.song_handle is None:
+            self.scrolltrack_b.setVisible(False)
+            return
+        song = self.song_handle.get_song()
+        if self.active_track_b_idx is None or not (0 <= self.active_track_b_idx < len(song.tracks)):
+            self.segments_b = []
+            self.beat_offsets_b = []
+            self.sample_starts_b = []
+            self.scrolltrack_b.setVisible(False)
+            if not self.guitar_mode:
+                self.scrolltrack.setMinimumHeight(340)
+            return
+
+        tr_b = song.tracks[self.active_track_b_idx]
+        self.segments_b, self.beat_offsets_b, self.sample_starts_b = track_to_view_segments(song, tr_b)
+        self.current_seg_b_idx = 0
+
+        if tr_b.instrument_role == "drums":
+            self.scrolltrack_b.set_string_labels(["1 BD", "2 SD", "3 HH", "4 OH", "5 T1", "6 T2"])
+        else:
+            self.scrolltrack_b.set_string_labels(["1 E", "2 B", "3 G", "4 D", "5 A", "6 E"])
+
+        self.scrolltrack_b.set_window([
+            (self.beat_offsets_b[i], s["pos"], s["duration"], s.get("tech", {}))
+            for i, s in enumerate(self.segments_b)
+        ])
+        if getattr(self.scrolltrack, "_auto_zoom_enabled", True):
+            self.scrolltrack_b.set_auto_zoom_enabled(True)
+            self.scrolltrack_b.set_auto_zoom_seconds(getattr(self.scrolltrack, "_auto_zoom_seconds", 5.0))
+        else:
+            self.scrolltrack_b.set_zoom(self.scrolltrack.zoom_factor)
+        self.scrolltrack_b.set_position(self.scrolltrack.current_beat, self.scrolltrack.bpm, snap=True)
+        self.scrolltrack_b.setVisible(not self.guitar_mode)
+        if not self.guitar_mode:
+            self.scrolltrack.setMinimumHeight(210)
+            self.scrolltrack_b.setMinimumHeight(210)
+
+    # --- Мини-карта / луп ---
+
+    def _sync_minimap_loop_visuals(self) -> None:
+        # Подсветка кнопок A/B
+        for btn in (self.btn_loop_a, self.btn_loop_b):
+            btn.setProperty("loopActive", bool(self.loop_active))
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+        if not self.segments:
+            if hasattr(self.scrolltrack, "set_loop_zone"):
+                self.scrolltrack.set_loop_zone(0.0, 0.0, False)
+            if hasattr(self.scrolltrack_b, "set_loop_zone"):
+                self.scrolltrack_b.set_loop_zone(0.0, 0.0, False)
+            return
+
         if not self.loop_active:
             self.minimap.set_state(self.current_seg_idx, 0, None)
-            self.loop_status_lbl.setText(tr(self.lang, "loop_whole"))
+            self.loop_status_lbl.setText(self._safe_tr("loop_whole", "Вся композиция", "Whole song"))
+            if hasattr(self.scrolltrack, "set_loop_zone"):
+                self.scrolltrack.set_loop_zone(0.0, 0.0, False)
+            if hasattr(self.scrolltrack_b, "set_loop_zone"):
+                self.scrolltrack_b.set_loop_zone(0.0, 0.0, False)
             return
+
         eff_start = max(0, self.loop_m_start - self.lead_in_bars)
         s_idx = next((i for i, s in enumerate(self.segments) if s.get("measure_idx", 0) >= eff_start), 0)
-        e_idx = next((i for i, s in enumerate(self.segments) if s.get("measure_idx", 0) > self.loop_m_end), len(self.segments))
+        e_idx = next(
+            (i for i, s in enumerate(self.segments) if s.get("measure_idx", 0) > self.loop_m_end),
+            len(self.segments),
+        )
         self.minimap.set_state(self.current_seg_idx, s_idx, e_idx)
+
+        # Подсветка зоны на дорожках (если метод поддержан виджетом)
+        try:
+            start_beat = self.beat_offsets[s_idx] if s_idx < len(self.beat_offsets) else 0.0
+            end_beat = self.beat_offsets[e_idx] if e_idx < len(self.beat_offsets) else self.total_beats
+            if hasattr(self.scrolltrack, "set_loop_zone"):
+                self.scrolltrack.set_loop_zone(start_beat, end_beat, True)
+            if hasattr(self.scrolltrack_b, "set_loop_zone"):
+                self.scrolltrack_b.set_loop_zone(start_beat, end_beat, True)
+        except Exception:
+            pass
+
         bar_w = "Bars" if self.lang == "en" else "Такты"
         lead_txt = f" (+{self.lead_in_bars})" if self.lead_in_bars > 0 else ""
         self.loop_status_lbl.setText(f"{bar_w} {self.loop_m_start + 1}–{self.loop_m_end + 1}{lead_txt}")
@@ -979,6 +2093,8 @@ class MainWindow(QMainWindow):
         self._sync_minimap_loop_visuals()
         self._apply_transport_settings()
 
+    # --- Темп и WSOLA ---
+
     def _change_bpm(self, delta: int) -> None:
         self._set_bpm(self.target_bpm + delta)
 
@@ -986,24 +2102,108 @@ class MainWindow(QMainWindow):
         self.target_bpm = max(20, min(260, int(bpm_val)))
         self._update_speed_label()
         self._apply_transport_settings()
+        self._maybe_show_pitch_hint()
+        self._update_guitar_hud_idle()
+
+    def _speed_text(self, eff_bpm: int, orig_bpm: int, song_bpm: int) -> str:
+        pct = int(round((eff_bpm / float(max(20, orig_bpm))) * 100))
+        base = f"{eff_bpm} / {song_bpm} BPM ({pct}%)"
+        if pct != 100:
+            eng = getattr(self.transport, "_last_stretch_engine", "none") if self.transport else "none"
+            if eng == "wsola":
+                base += " · WSOLA (тон сохранён)" if self.lang == "ru" else " · WSOLA (pitch preserved)"
+            else:
+                base += " · resample (тон изменён)" if self.lang == "ru" else " · resample (pitch changes)"
+        return base
 
     def _update_speed_label(self) -> None:
-        pct = int(round((self.target_bpm / float(max(20, self.reference_bpm))) * 100))
-        self.speed_lbl.setText(f"{self.target_bpm} / {self.song_bpm} BPM ({pct}%)")
+        self.speed_lbl.setText(self._speed_text(self.target_bpm, self.reference_bpm, self.song_bpm))
+
+    def _update_speed_tooltip(self) -> None:
+        if self.lang == "ru":
+            self.speed_lbl.setToolTip(
+                "Замедление с сохранением тона (WSOLA) применяется только к петле ≤20 сек.\n"
+                "Для всего трека используется быстрый resample — тон меняется.\n\n"
+                "Как: [ A ] [ B ] выделить петлю → ½ или -5 → WSOLA."
+            )
+        else:
+            self.speed_lbl.setToolTip(
+                "Pitch-preserving slowdown (WSOLA) applies only to loops ≤20s.\n"
+                "Full track uses fast resample — pitch changes.\n\n"
+                "How: [ A ] [ B ] select loop → ½ or -5 → WSOLA."
+            )
+
+    def _loop_duration_sec(self) -> float:
+        if not self.loop_active or not self.segments or self.song_handle is None:
+            return 999.0
+        try:
+            song = self.song_handle.get_song()
+            eff_start = max(0, self.loop_m_start - self.lead_in_bars)
+            s_idx = next((i for i, s in enumerate(self.segments) if s.get("measure_idx", 0) >= eff_start), 0)
+            e_idx = next(
+                (i for i, s in enumerate(self.segments) if s.get("measure_idx", 0) > self.loop_m_end),
+                len(self.segments),
+            )
+            start_s = self.sample_starts[s_idx] if s_idx < len(self.sample_starts) else 0
+            if e_idx < len(self.sample_starts):
+                end_s = self.sample_starts[e_idx]
+            else:
+                end_s = song.total_samples()
+            return max(0.0, (end_s - start_s) / float(song.sample_rate))
+        except Exception:
+            return 999.0
+
+    def _maybe_show_pitch_hint(self) -> None:
+        if self._pitch_hint_shown:
+            return
+        if abs(self.target_bpm - self.reference_bpm) < 1:
+            return
+        if self.loop_active and self._loop_duration_sec() <= 20.0:
+            return
+        self._pitch_hint_shown = True
+        if self.lang == "ru":
+            self.pos_lbl.setText(
+                "Тон сохраняется только на петле ≤20 сек. Выделите петлю [A]...[B] для честного замедления."
+            )
+        else:
+            self.pos_lbl.setText(
+                "Pitch is preserved only on loop ≤20s. Select a loop [A]...[B] for pitch-preserving slowdown."
+            )
+
+    # --- Рендер и навигация ---
 
     def _render_at_segment(self, idx: int, preview_sound: bool = False) -> None:
         if not self.segments:
             return
         self.current_seg_idx = max(0, min(idx, len(self.segments) - 1))
         seg = self.segments[self.current_seg_idx]
-        nxt = [] if self.guitar_mode else next((self.segments[j]["pos"] for j in range(self.current_seg_idx + 1, len(self.segments)) if self.segments[j]["pos"]), [])
+        nxt = (
+            []
+            if self.guitar_mode
+            else next(
+                (
+                    self.segments[j]["pos"]
+                    for j in range(self.current_seg_idx + 1, len(self.segments))
+                    if self.segments[j]["pos"]
+                ),
+                [],
+            )
+        )
         self._sync_minimap_loop_visuals()
         self.scrolltrack.show_paused(self.target_bpm, self.beat_offsets[self.current_seg_idx])
+        if self.scrolltrack_b.isVisible():
+            self.scrolltrack_b.show_paused(self.target_bpm, self.beat_offsets[self.current_seg_idx])
         self.fretboard.render(seg["pos"], preview=nxt, techs=seg.get("tech", {}))
         if preview_sound and self.transport and not self.transport.is_playing and self.sample_starts:
             s0 = self.sample_starts[self.current_seg_idx]
-            dur = (self.sample_starts[self.current_seg_idx + 1] - s0) if (self.current_seg_idx + 1) < len(self.sample_starts) else 20000
+            dur = (
+                (self.sample_starts[self.current_seg_idx + 1] - s0)
+                if (self.current_seg_idx + 1) < len(self.sample_starts)
+                else 20000
+            )
             self.transport.preview_segment_notes(s0, dur)
+        self._update_guitar_hud_idle()
+
     def _jump_to_segment(self, idx: int) -> None:
         if not self.segments or self.transport is None:
             return
@@ -1013,26 +2213,145 @@ class MainWindow(QMainWindow):
 
     def _on_scrolltrack_seek(self, target_beat: float) -> None:
         if self.beat_offsets:
-            self._jump_to_segment(min(range(len(self.beat_offsets)), key=lambda i: abs(self.beat_offsets[i] - target_beat)))
+            idx = min(range(len(self.beat_offsets)), key=lambda i: abs(self.beat_offsets[i] - target_beat))
+            self._jump_to_segment(idx)
+
+    def _on_scrolltrack_b_seek(self, target_beat: float) -> None:
+        if self.sample_starts_b:
+            idx_b = min(range(len(self.sample_starts_b)), key=lambda i: abs(self.beat_offsets_b[i] - target_beat))
+            if self.beat_offsets:
+                idx_a = min(range(len(self.beat_offsets)), key=lambda i: abs(self.beat_offsets[i] - target_beat))
+                self._jump_to_segment(idx_a)
+            elif self.transport is not None:
+                if self.transport.is_playing:
+                    self._stop_playback()
+                self.transport.seek_to_sample(self.sample_starts_b[idx_b])
+                self.scrolltrack_b.show_paused(self.target_bpm, target_beat)
+                self.scrolltrack.show_paused(self.target_bpm, target_beat)
+
+    def _on_scrolltrack_note_clicked(self, beat: float, string: int, fret: int) -> None:
+        idx = min(range(len(self.beat_offsets)), key=lambda i: abs(self.beat_offsets[i] - beat)) if self.beat_offsets else 0
+        seg = self.segments[idx] if self.segments else {}
+        tech = seg.get("tech", {}).get(f"{string}:{fret}", "")
+        tech_txt = f" · {tech}" if tech else ""
+        if self.lang == "en":
+            self.pos_lbl.setText(f"Note: string {string}, fret {fret}{tech_txt}")
+        else:
+            self.pos_lbl.setText(f"Нота: струна {string}, лад {fret}{tech_txt}")
+
+    def _on_scrolltrack_note_context_menu(self, beat: float, string: int, fret: int, global_pos) -> None:
+        idx = min(range(len(self.beat_offsets)), key=lambda i: abs(self.beat_offsets[i] - beat)) if self.beat_offsets else 0
+        seg = self.segments[idx] if self.segments else {}
+        tech = seg.get("tech", {}).get(f"{string}:{fret}", "")
+        tech_txt = f" · {tech}" if tech else ""
+
+        menu = QMenu(self)
+        a_edit = menu.addAction(icon("pencil", "#f5eee6", 15), "Изменить струну/лад…")
+        a_edit.triggered.connect(lambda: self._on_edit_note_dialog(self.segments, idx, string, fret, self.active_track_idx))
+        a_mark = menu.addAction(icon("flag", "#fbbf24", 15), "Пометить как сложное место")
+        a_mark.triggered.connect(lambda: (self._jump_to_segment(idx), self._on_mark_hard_spot()))
+        a_loop = menu.addAction(icon("repeat", "#f5eee6", 15), f"Залупить с такта {seg.get('measure_idx', 0) + 1}")
+        a_loop.triggered.connect(lambda: (self._jump_to_segment(idx), self._on_set_loop_a()))
+        menu.addSeparator()
+        copy_txt = f"Струна {string}, лад {fret}{tech_txt}" if self.lang == "ru" else f"String {string}, fret {fret}{tech_txt}"
+        a_copy = menu.addAction(icon("copy", "#f5eee6", 15), f"Скопировать: {copy_txt}")
+        a_copy.triggered.connect(
+            lambda: (QApplication.clipboard().setText(copy_txt), self.pos_lbl.setText(f"Скопировано: {copy_txt}"))
+        )
+        a_clear = menu.addAction(icon("x", "#f5eee6", 15), "Снять выделение")
+        a_clear.triggered.connect(self.scrolltrack.clear_selection)
+        menu.exec(global_pos)
+
+    def _on_scrolltrack_b_note_context_menu(self, beat: float, string: int, fret: int, global_pos) -> None:
+        idx = min(range(len(self.beat_offsets_b)), key=lambda i: abs(self.beat_offsets_b[i] - beat)) if self.beat_offsets_b else 0
+        seg = self.segments_b[idx] if self.segments_b else {}
+        menu = QMenu(self)
+        a_edit = menu.addAction(icon("pencil", "#f5eee6", 15), "Изменить струну/лад…")
+        a_edit.triggered.connect(
+            lambda: self._on_edit_note_dialog(self.segments_b, idx, string, fret, self.active_track_b_idx)
+        )
+        a_loop = menu.addAction(icon("repeat", "#f5eee6", 15), f"Залупить с такта {seg.get('measure_idx', 0) + 1}")
+        a_loop.triggered.connect(lambda: (self._on_scrolltrack_seek(beat), self._on_set_loop_a()))
+        menu.addSeparator()
+        copy_txt = f"Струна {string}, лад {fret}" if self.lang == "ru" else f"String {string}, fret {fret}"
+        a_copy = menu.addAction(icon("copy", "#f5eee6", 15), f"Скопировать: {copy_txt}")
+        a_copy.triggered.connect(
+            lambda: (QApplication.clipboard().setText(copy_txt), self.pos_lbl.setText(f"Скопировано: {copy_txt}"))
+        )
+        a_clear = menu.addAction(icon("x", "#f5eee6", 15), "Снять выделение")
+        a_clear.triggered.connect(self.scrolltrack_b.clear_selection)
+        menu.exec(global_pos)
 
     def _step_measure(self, delta: int) -> None:
         if not self.segments:
             return
         cur_m = self.segments[self.current_seg_idx].get("measure_idx", 0)
-        first_in_cur = next((i for i, s in enumerate(self.segments) if s.get("measure_idx", 0) == cur_m), self.current_seg_idx)
+        first_in_cur = next(
+            (i for i, s in enumerate(self.segments) if s.get("measure_idx", 0) == cur_m),
+            self.current_seg_idx,
+        )
         if delta < 0:
-            target_idx = first_in_cur if self.current_seg_idx > first_in_cur else next((i for i, s in enumerate(self.segments) if s.get("measure_idx", 0) == max(0, cur_m - 1)), 0)
+            target_idx = (
+                first_in_cur
+                if self.current_seg_idx > first_in_cur
+                else next(
+                    (i for i, s in enumerate(self.segments) if s.get("measure_idx", 0) == max(0, cur_m - 1)),
+                    0,
+                )
+            )
         else:
-            target_idx = next((i for i, s in enumerate(self.segments) if s.get("measure_idx", 0) >= cur_m + 1), len(self.segments) - 1)
+            target_idx = next(
+                (i for i, s in enumerate(self.segments) if s.get("measure_idx", 0) >= cur_m + 1),
+                len(self.segments) - 1,
+            )
         self._jump_to_segment(target_idx)
 
     def _on_track_changed(self, idx: int) -> None:
         if idx >= 0:
             self.active_track_idx = idx
+            if self.active_track_b_idx == idx:
+                self.active_track_b_idx = None
+                self.track_b_combo.blockSignals(True)
+                self.track_b_combo.setCurrentIndex(0)
+                self.track_b_combo.blockSignals(False)
             self._refresh_track_view()
             if self.transport is not None:
                 self.transport.target_track_idx = idx
                 self.transport.audio.set_track_gains(self.transport._compute_effective_gains())
+
+    # --- Step-режим ---
+
+    def _on_step_play(self) -> None:
+        if self.transport is None or not self.segments:
+            return
+        if self.transport.is_playing:
+            self._stop_playback()
+            return
+        if not self.transport.is_ready:
+            self.pos_lbl.setText("Подготовка дорожек…" if self.lang == "ru" else "Preparing tracks…")
+            return
+
+        cur_m = self.segments[self.current_seg_idx].get("measure_idx", 0)
+        self.loop_active = True
+        self.loop_m_start = cur_m
+        self.loop_m_end = cur_m
+        self.reference_bpm = self._get_measure_bpm(cur_m)
+        self._update_speed_label()
+        self._sync_minimap_loop_visuals()
+
+        self._step_mode_active = False
+        self._on_toggle_play()
+
+        self._step_mode_active = True
+        self._step_start_measure = cur_m
+        self._step_loops_at_start = 0
+
+        if self.lang == "ru":
+            self.pos_lbl.setText(f"Шаг: такт {cur_m + 1}")
+        else:
+            self.pos_lbl.setText(f"Step: bar {cur_m + 1}")
+
+    # --- Play/Stop ---
 
     def _on_toggle_play(self) -> None:
         if self.transport is None:
@@ -1041,25 +2360,46 @@ class MainWindow(QMainWindow):
             self._stop_playback()
         else:
             if not self.transport.is_ready:
-                self.pos_lbl.setText("⏳ Preparing tracks…" if self.lang == "en" else "⏳ Дорожки ещё готовятся…")
+                msg = self._bg_status_text if getattr(self, "_bg_status_text", "") else ""
+                if msg.startswith("Ошибка") or msg.startswith("Error"):
+                    self.pos_lbl.setText(msg)
+                else:
+                    self.pos_lbl.setText("Подготовка дорожек…" if self.lang == "ru" else "Preparing tracks…")
+                return
+            if getattr(self.transport, "is_rebuilding_buffer", False):
+                self._pending_play = True
+                self.pos_lbl.setText("Подготовка звука…" if self.lang == "ru" else "Preparing audio…")
+                QTimer.singleShot(200, self._poll_bg_status)
                 return
             self._apply_transport_settings()
             cur_b = self.beat_offsets[self.current_seg_idx] if self.beat_offsets else 0.0
             self.scrolltrack.set_position(cur_b, self.target_bpm, snap=True)
+            if self.scrolltrack_b.isVisible():
+                self.scrolltrack_b.set_position(cur_b, self.target_bpm, snap=True)
             self.transport.play()
-            self.btn_play.setObjectName("BtnStop")
-            self.btn_play.setText(tr(self.lang, "btn_stop"))
-            self.btn_play.setStyle(self.btn_play.style())
+            self._set_play_button_visual(True)
             self._ui_timer.start()
 
     def _stop_playback(self) -> None:
         self._ui_timer.stop()
+        self._pending_play = False
+        was_step = self._step_mode_active
+        self._step_mode_active = False
+
         self.scrolltrack.stop()
+        if self.scrolltrack_b.isVisible():
+            self.scrolltrack_b.stop()
         if self.transport is not None:
             self.transport.stop()
-        self.btn_play.setObjectName("BtnPlay")
-        self.btn_play.setText(tr(self.lang, "btn_play"))
-        self.btn_play.setStyle(self.btn_play.style())
+
+        if was_step and self.loop_active:
+            self.loop_active = False
+            self.reference_bpm = self.song_bpm
+            self._update_speed_label()
+            self._sync_minimap_loop_visuals()
+
+        self._set_play_button_visual(False)
+        self._update_guitar_hud_idle()
 
     def _on_ui_tick(self) -> None:
         if self.transport is None or not self.transport.is_playing:
@@ -1069,40 +2409,81 @@ class MainWindow(QMainWindow):
         local_orig_bpm = self._get_measure_bpm(cur_m)
         eff_bpm = int(round(local_orig_bpm * self.transport.current_speed_factor))
         pct = int(round((eff_bpm / float(max(20, local_orig_bpm))) * 100))
-        spd_txt = f"{eff_bpm} / {self.song_bpm} BPM ({pct}%)"
+        spd_txt = self._speed_text(eff_bpm, local_orig_bpm, self.song_bpm)
         if self.speed_lbl.text() != spd_txt:
             self.speed_lbl.setText(spd_txt)
+
         if self.guitar_mode:
-            hud_txt = f"🎯 {eff_bpm} / {self.song_bpm} BPM ({pct}%) · Pass {self.transport.session.loops_run + 1}"
+            hud_txt = f"{eff_bpm} / {self.song_bpm} BPM ({pct}%) · Pass {self.transport.session.loops_run + 1}"
             if self.hud_tempo_lbl.text() != hud_txt:
                 self.hud_tempo_lbl.setText(hud_txt)
+
         if self.listen_play_mode and not self.transport.is_in_preroll:
             pass_num = self.transport.session.loops_run
             if pass_num != self._last_listen_play_pass:
                 self._last_listen_play_pass = pass_num
                 is_listen = (pass_num % 2) == 0
                 self.transport.set_target_gain(1.0 if is_listen else 0.30)
+
         if self.transport.is_in_preroll:
             base_beat = self.beat_offsets[self.current_seg_idx] if self.beat_offsets else 0.0
             lead_beat = base_beat + self.transport.preroll_beat_offset
             self.scrolltrack.set_position(lead_beat, eff_bpm, snap=False)
+            if self.scrolltrack_b.isVisible():
+                self.scrolltrack_b.set_position(lead_beat, eff_bpm, snap=False)
             beats_left = max(1, int(abs(self.transport.preroll_beat_offset)) + 1)
-            pre_txt = f"🥁 Count-in: {beats_left}…" if self.lang == "en" else f"🥁 Отсчёт: {beats_left}…"
+            pre_txt = f"Count-in: {beats_left}…" if self.lang == "en" else f"Отсчёт: {beats_left}…"
             if self.pos_lbl.text() != pre_txt:
                 self.pos_lbl.setText(pre_txt)
             return
-        pos = self.transport.audible_sample_pos
+
+        pos = self.transport.visual_sample_pos
         idx, beat = sample_to_segment_and_beat(pos, self.sample_starts, self.beat_offsets, self.segments)
         changed = idx != self.current_seg_idx
         self.current_seg_idx = idx
         self.scrolltrack.set_position(beat, eff_bpm, snap=False)
+        if self.scrolltrack_b.isVisible():
+            self.scrolltrack_b.set_position(beat, eff_bpm, snap=False)
+
+        if self._step_mode_active and self.transport is not None:
+            if self.transport.session.loops_run > self._step_loops_at_start:
+                self._stop_playback()
+                self._step_mode_active = False
+                self.loop_active = False
+                next_m = self._step_start_measure + 1
+                next_idx = next(
+                    (i for i, s in enumerate(self.segments) if s.get("measure_idx", 0) >= next_m),
+                    len(self.segments) - 1,
+                )
+                self._jump_to_segment(next_idx)
+                if self.lang == "ru":
+                    self.pos_lbl.setText(f"Готово. Следующий: такт {next_m + 1}")
+                else:
+                    self.pos_lbl.setText(f"Done. Next: bar {next_m + 1}")
+                return
+
         if changed and 0 <= idx < len(self.segments):
             if not self.guitar_mode:
                 self._sync_minimap_loop_visuals()
             seg = self.segments[idx]
-            nxt = [] if self.guitar_mode else next((self.segments[j]["pos"] for j in range(idx + 1, len(self.segments)) if self.segments[j]["pos"]), [])
+            nxt = (
+                []
+                if self.guitar_mode
+                else next(
+                    (
+                        self.segments[j]["pos"]
+                        for j in range(idx + 1, len(self.segments))
+                        if self.segments[j]["pos"]
+                    ),
+                    [],
+                )
+            )
             self.fretboard.render(seg["pos"], preview=nxt, techs=seg.get("tech", {}))
-            pos_txt = f"Bar {seg.get('measure_idx', 0) + 1} · Loops: {self.transport.session.loops_run}" if self.lang == "en" else f"Такт {seg.get('measure_idx', 0) + 1} · Кругов: {self.transport.session.loops_run}"
+            pos_txt = (
+                f"Bar {seg.get('measure_idx', 0) + 1} · Loops: {self.transport.session.loops_run}"
+                if self.lang == "en"
+                else f"Такт {seg.get('measure_idx', 0) + 1} · Кругов: {self.transport.session.loops_run}"
+            )
             if self.pos_lbl.text() != pos_txt:
                 self.pos_lbl.setText(pos_txt)
 
@@ -1119,18 +2500,24 @@ class MainWindow(QMainWindow):
                 self.current_exercise.local_bpm = new_bpm
                 self.current_exercise = self.ex_store.save_exercise(self.current_exercise)
                 self._refresh_resume_button()
-            self.pos_lbl.setText(f"🎯 +5 BPM -> {new_bpm} BPM!")
+            self.pos_lbl.setText(f"+5 BPM -> {new_bpm} BPM!")
         else:
-            self.pos_lbl.setText("✓ 1/2 clean pass" if self.lang == "en" else "✓ Чистый проход 1/2")
-        self.btn_clean_pass.setText(f"{tr(self.lang, 'btn_clean')} ({self.transport.clean_passes_streak}/2)")
+            self.pos_lbl.setText("1/2 clean pass" if self.lang == "en" else "Чистый проход 1/2")
+        clean_txt = self._safe_tr("btn_clean", "Чисто", "Clean")
+        self.btn_clean_pass.setText(f"{clean_txt} ({self.transport.clean_passes_streak}/2)")
 
     def _on_retry_pass(self) -> None:
         if self.transport is None or not self.segments:
             return
         self.transport.clean_passes_streak = 0
         self.transport.restarts_count = getattr(self.transport, "restarts_count", 0) + 1
-        self.btn_clean_pass.setText(f"{tr(self.lang, 'btn_clean')} (0/2)")
-        start_m = max(0, self.loop_m_start - self.lead_in_bars) if self.loop_active else self.segments[self.current_seg_idx].get("measure_idx", 0)
+        clean_txt = self._safe_tr("btn_clean", "Чисто", "Clean")
+        self.btn_clean_pass.setText(f"{clean_txt} (0/2)")
+        start_m = (
+            max(0, self.loop_m_start - self.lead_in_bars)
+            if self.loop_active
+            else self.segments[self.current_seg_idx].get("measure_idx", 0)
+        )
         seg_idx = next((i for i, s in enumerate(self.segments) if s.get("measure_idx", 0) >= start_m), 0)
         self._jump_to_segment(seg_idx)
 

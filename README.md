@@ -1,3 +1,4 @@
+# v2 — experimental. Свой рендерер табов + синхронизация MP3
 # 🎸 Guitar Practice Studio
 
 **Language:** English | [Русский](#-guitar-practice-studio-русская-версия)

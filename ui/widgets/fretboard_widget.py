@@ -326,9 +326,13 @@ class FretboardWidget(QWidget):
                 nm = self._note_label(st, fr)
                 if nm not in names:
                     names.append(nm)
-            p.setFont(QFont("Segoe UI", 10, QFont.Bold))
+            p.setFont(QFont("Segoe UI", 9, QFont.Bold))
             p.setPen(QColor("#cbd5e1"))
-            p.drawText(QRectF(w - 280, 4, 268, 26), Qt.AlignVCenter | Qt.AlignRight, "Ноты: " + " · ".join(names))
+            p.drawText(
+                QRectF(w - 320, 4, 296, 26),
+                Qt.AlignVCenter | Qt.AlignRight,
+                "Ноты: " + " · ".join(names),
+            )
         
         # Фоновый контур всего блока гаммы / пентатоники (если включено упражнение)
         active_set = {(st, fr) for st, fr in self._cur_pts}

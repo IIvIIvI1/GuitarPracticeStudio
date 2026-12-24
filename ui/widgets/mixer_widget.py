@@ -1,14 +1,24 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QPushButton, QScrollArea, QSlider, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QVBoxLayout,
+    QWidget,
+)
 
 from core.models import Track
+
 
 class MixerWidget(QScrollArea):
     """Компактный микшер дорожек с мгновенным Mute / Solo / Громкостью."""
 
-    channelChanged = Signal(int, float, bool, bool)  # track_idx, volume, muted, solo
+    channelChanged = Signal(int, float, bool, bool)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -56,13 +66,21 @@ class MixerWidget(QScrollArea):
             btn_m.setChecked(tr.is_muted)
             btn_m.setFixedSize(24, 22)
             btn_m.setFocusPolicy(Qt.NoFocus)
-            btn_m.setStyleSheet("QPushButton:checked { background-color: #dc2626; border-color: #ef4444; }")
+            btn_m.setToolTip("Mute")
+            btn_m.setStyleSheet(
+                "QPushButton { padding: 0px; min-height: 0px; }"
+                "QPushButton:checked { background-color: #b91c1c; border-color: #dc2626; }"
+            )
 
             btn_s = QPushButton("S")
             btn_s.setCheckable(True)
             btn_s.setFixedSize(24, 22)
             btn_s.setFocusPolicy(Qt.NoFocus)
-            btn_s.setStyleSheet("QPushButton:checked { background-color: #d97706; border-color: #f59e0b; }")
+            btn_s.setToolTip("Solo")
+            btn_s.setStyleSheet(
+                "QPushButton { padding: 0px; min-height: 0px; }"
+                "QPushButton:checked { background-color: #b45309; border-color: #f59e0b; }"
+            )
             self._solo_btns[tr.index] = btn_s
 
             top.addWidget(btn_m)

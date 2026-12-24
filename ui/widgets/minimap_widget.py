@@ -17,7 +17,7 @@ class MinimapWidget(QWidget):
         self._current_idx = 0
         self._loop_start = 0
         self._loop_end = None
-        self._error_counts = {}  # seg_idx -> число промахов
+        self._error_counts = {}
 
     def set_song_data(self, segments):
         self._segments = list(segments or [])
@@ -56,23 +56,25 @@ class MinimapWidget(QWidget):
         w = float(self.width())
         h = float(self.height())
 
-        p.setPen(QPen(QColor("#1f2937"), 1.0))
-        p.setBrush(QColor("#0f172a"))
+        # Тёплая карточка
+        p.setPen(QPen(QColor("#241e1a"), 1.0))
+        p.setBrush(QColor("#151210"))
         p.drawRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), 8, 8)
 
         total = len(self._segments)
         if total == 0:
+            p.end()
             return
 
         inner_x = 6.0
         inner_w = max(10.0, w - 12.0)
 
-        # Подсветка активной петли A - B
+        # Петля A - B: изумрудная полупрозрачная зона
         if self._loop_end is not None and self._loop_end > self._loop_start:
             lx0 = inner_x + (self._loop_start / float(total)) * inner_w
             lx1 = inner_x + (min(total, self._loop_end) / float(total)) * inner_w
-            p.setPen(QPen(QColor("#38bdf8"), 1.0))
-            p.setBrush(QColor(56, 189, 248, 36))
+            p.setPen(QPen(QColor("#10b981"), 1.0))
+            p.setBrush(QColor(16, 185, 129, 36))
             p.drawRoundedRect(QRectF(lx0, 3.0, max(4.0, lx1 - lx0), h - 6.0), 4, 4)
 
         # Столбики плотности нот и тепловая карта ошибок
@@ -92,9 +94,9 @@ class MinimapWidget(QWidget):
             if errs > 0:
                 col = QColor("#ef4444" if errs >= 2 else "#f59e0b")
             elif i <= self._current_idx:
-                col = QColor("#38bdf8")
+                col = QColor("#3b9b7e")
             else:
-                col = QColor("#334155")
+                col = QColor("#3b312b")
 
             p.setPen(Qt.NoPen)
             p.setBrush(col)
@@ -105,4 +107,3 @@ class MinimapWidget(QWidget):
         p.setPen(QPen(QColor("#10b981"), 2.2))
         p.drawLine(QPointF(cx, 2.0), QPointF(cx, h - 2.0))
         p.end()
-

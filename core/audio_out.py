@@ -155,8 +155,10 @@ class AudioOut:
             dst *= (1.0 / np.sqrt(float(active)))
         if self._metro_buf.shape[0] > 0 and self.metro_gain > 1e-4:
             dst += self._metro_buf[s0:s1] * self.metro_gain
-        np.clip(dst, -0.96, 0.96, out=dst)
-
+        # Мягкий лимитер: без резких срезов, хрип пропадает
+        np.tanh(dst * 0.95, out=dst)
+        dst *= 1.05
+        
     def _audio_callback(self, outdata: np.ndarray, frames: int, time_info, status: sd.CallbackFlags) -> None:
         if status.output_underflow:
             self.underrun_count += 1

@@ -3,15 +3,52 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 from dataclasses import asdict
 from datetime import datetime, timezone
 
 from core.models import PracticeSession
 
+
+def _is_valid_sf2(path: str) -> bool:
+    try:
+        if not os.path.isfile(path) or os.path.getsize(path) < 50_000:
+            return False
+        with open(path, "rb") as f:
+            head = f.read(12)
+        return len(head) >= 12 and head[0:4] == b"RIFF" and head[8:12] == b"sfbk"
+    except OSError:
+        return False
+
+
 class AppStorage:
-    """Слой хранения (storage/): настройки аудио, слот user_bank.sf2 (Р-9) и лог сессий (Р-10)."""
+    """Слой хранения (storage/): настройки аудио, слот user_bank.sf2 и лог сессий."""
 
     def __init__(self, storage_dir: str) -> None:
+        if getattr(sys, "frozen", False):
+            exe_dir = os.path.dirname(sys.executable)
+            target = os.path.join(exe_dir, "storage")
+            bundle = getattr(sys, "_MEIPASS", None)
+
+            if bundle:
+                bundle_storage = os.path.join(bundle, "storage")
+                if os.path.isdir(bundle_storage) and not os.path.isdir(target):
+                    try:
+                        shutil.copytree(bundle_storage, target)
+                    except (OSError, shutil.Error):
+                        pass
+
+            try:
+                os.makedirs(target, exist_ok=True)
+                probe = os.path.join(target, ".write_test")
+                with open(probe, "w", encoding="utf-8") as f:
+                    f.write("ok")
+                os.remove(probe)
+                storage_dir = target
+            except OSError:
+                appdata = os.environ.get("APPDATA") or os.path.expanduser("~")
+                storage_dir = os.path.join(appdata, "GuitarPracticeStudio", "storage")
+
         self.storage_dir = os.path.abspath(storage_dir)
         os.makedirs(self.storage_dir, exist_ok=True)
         self.settings_path = os.path.join(self.storage_dir, "settings.json")
@@ -19,7 +56,6 @@ class AppStorage:
         self.sessions_dir = os.path.join(self.storage_dir, "sessions")
         os.makedirs(self.sessions_dir, exist_ok=True)
 
-        # Р-9: подтверждение пользователя хранится ТОЛЬКО в памяти текущей сессии, не на диске
         self.user_bank_confirmed_in_session: bool = False
 
     def load_audio_settings(self) -> dict:
@@ -56,8 +92,31 @@ class AppStorage:
         }
         with open(self.settings_path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
+
+    def load_sync_offset_ms(self) -> int:
+        if not os.path.isfile(self.settings_path):
+            return 0
+        try:
+            with open(self.settings_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return max(-300, min(300, int(data.get("sync_offset_ms", 0))))
+        except Exception:
+            return 0
+
+    def save_sync_offset_ms(self, ms: int) -> None:
+        data = {}
+        if os.path.isfile(self.settings_path):
+            try:
+                with open(self.settings_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+        data["sync_offset_ms"] = max(-300, min(300, int(ms)))
+        with open(self.settings_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+
     def get_active_user_bank(self) -> str | None:
-        if os.path.isfile(self.user_bank_path) and os.path.getsize(self.user_bank_path) > 4096:
+        if _is_valid_sf2(self.user_bank_path):
             return self.user_bank_path
         return None
 
@@ -66,6 +125,11 @@ class AppStorage:
         dst = os.path.abspath(self.user_bank_path)
         if not os.path.isfile(src):
             raise FileNotFoundError(f"Файл SoundFont не найден: {source_sf2_path}")
+        if not _is_valid_sf2(src):
+            raise ValueError(
+                "Выбранный файл не похож на корректный SoundFont (.sf2). "
+                "Проверьте, что скачана полная банка (обычно 10–200 МБ), а не заглушка."
+            )
         os.makedirs(self.storage_dir, exist_ok=True)
         if src.lower() != dst.lower():
             shutil.copyfile(src, dst)
@@ -98,10 +162,8 @@ class AppStorage:
             json.dump({"tabs_dir": norm}, f, ensure_ascii=False, indent=2)
 
     def save_practice_session(self, session: PracticeSession) -> str | None:
-        """Сохраняет статистику занятия и stumble_marks (Р-10) в storage/sessions/."""
         if session.loops_run == 0 and not session.stumble_marks:
             return None
-
         stamp = datetime.now(timezone.utc).astimezone().strftime("%Y%m%d_%H%M%S")
         out_path = os.path.join(self.sessions_dir, f"session_{stamp}.json")
         payload = {
@@ -111,6 +173,39 @@ class AppStorage:
             "loops_run": session.loops_run,
             "stumble_marks": [asdict(m) for m in session.stumble_marks],
         }
-        with open(out_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-        return out_path
+    def _tab_edits_path(self) -> str:
+        return os.path.join(self.storage_dir, "tab_edits.json")
+
+    def load_tab_edits(self, tab_path: str) -> list[dict]:
+        if not tab_path:
+            return []
+        p = self._tab_edits_path()
+        if not os.path.isfile(p):
+            return []
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            key = os.path.abspath(tab_path)
+            edits = data.get(key, [])
+            return edits if isinstance(edits, list) else []
+        except Exception:
+            return []
+
+    def save_tab_edits(self, tab_path: str, edits: list[dict]) -> None:
+        if not tab_path:
+            return
+        p = self._tab_edits_path()
+        data = {}
+        if os.path.isfile(p):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+        key = os.path.abspath(tab_path)
+        data[key] = edits
+        try:
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass

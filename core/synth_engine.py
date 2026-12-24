@@ -7,10 +7,14 @@ from core.models import Note, Song, Technique, Track
 
 GUITAR_OPEN_MIDI = (64, 59, 55, 50, 45, 40, 35)
 BASS_OPEN_MIDI = (43, 38, 33, 28, 23, 18)
+DRUM_STRING_MAP = {1: 36, 2: 38, 3: 42, 4: 46, 5: 50, 6: 43}
 
 def note_to_midi(track: Track, note: Note) -> int:
     if track.instrument_role == "drums":
-        return max(27, min(87, int(note.fret)))
+        fr = int(note.fret)
+        if 27 <= fr <= 87:
+            return fr
+        return DRUM_STRING_MAP.get(int(note.string), 36)
     s_idx = max(0, int(note.string) - 1)
     if track.instrument_role == "bass":
         base = BASS_OPEN_MIDI[min(s_idx, len(BASS_OPEN_MIDI) - 1)]
@@ -183,19 +187,29 @@ def _render_tsf_region(
         bank = 128 if is_drum else 0
         prog = 0 if is_drum else max(0, min(127, int(track.program)))
 
+        # Если парсер не заполнил program (0 = рояль), подставляем по роли/имени трека
+        if not is_drum and prog == 0:
+            role = (getattr(track, "instrument_role", "") or "").lower()
+            name = (getattr(track, "name", "") or "").lower()
+            if role == "bass" or "bass" in name or "бас" in name:
+                prog = 33   # Electric Bass (finger)
+            elif "guitar" in name or "гитар" in name or role in ("guitar", "lead", "rhythm"):
+                prog = 25   # Acoustic Guitar (steel); при желании 27/29
+            is_drum = track.instrument_role == "drums"
+            ch = 9 if is_drum else (track.index if track.index < 9 else min(15, track.index + 1))
+            bank = 128 if is_drum else 0
+            prog = 0 if is_drum else max(0, min(127, int(track.program)))
         try:
             synth.program_select(ch, sfid, bank, prog)
         except Exception:
-            try:
-                synth.program_select(ch, sfid, 0, 0)
-            except Exception:
-                pass
+            pass
 
 
         tr_vol = 1.0 if ignore_track_gain else float(track.volume)
         synth.control_change(ch, 7, max(0, min(127, int(tr_vol * 115))))
-        synth.pitchbend_range(ch, 2.0)
-        synth.pitchbend(ch, 8192)
+        if not is_drum:
+            synth.pitchbend_range(ch, 2.0)
+            synth.pitchbend(ch, 8192)
 
         for m in track.measures:
             if m.start_sample >= end_sample or (m.start_sample + m.duration_sample) <= start_sample:
@@ -217,7 +231,8 @@ def _render_tsf_region(
                     bend_val = 8192
                     if note.technique == Technique.BEND and note.bend_semitones > 0:
                         bend_val = min(16383, int(8192 + (min(2.0, note.bend_semitones) / 2.0) * 8191))
-                    events.append((on_pos, 1, "bend", ch, bend_val, 0))
+                    if not is_drum:
+                        events.append((on_pos, 1, "bend", ch, bend_val, 0))
                     events.append((on_pos, 2, "on", ch, midi, vel))
                     events.append((off_pos, 0, "off", ch, midi, 0))
 
@@ -247,17 +262,52 @@ class SynthEngine:
 
     def __init__(self, user_bank_path: str | None = None) -> None:
         self.user_bank_path = user_bank_path
+        self.auto_balance: bool = True   # авто-выравнивание громкости треков
 
     def set_user_bank(self, path: str | None) -> None:
         self.user_bank_path = path
 
     def _has_valid_sf2(self) -> bool:
-        return bool(
-            self.user_bank_path
-            and os.path.isfile(self.user_bank_path)
-            and os.path.getsize(self.user_bank_path) > 4096
-        )
+        p = self.user_bank_path
+        if not p or not os.path.isfile(p) or os.path.getsize(p) < 50_000:
+            return False
+        try:
+            with open(p, "rb") as f:
+                head = f.read(12)
+            return len(head) >= 12 and head[0:4] == b"RIFF" and head[8:12] == b"sfbk"
+        except OSError:
+            return False
 
+    def _auto_balance(self, buffers: dict[int, np.ndarray], song: Song) -> None:
+        """Выравнивает RMS мелодических треков к общему уровню с учётом пиков."""
+        target_rms = 0.09
+        peak_limit = 0.90
+
+        for tr in song.tracks:
+            buf = buffers.get(tr.index)
+            if buf is None or buf.size == 0:
+                continue
+
+            if tr.instrument_role == "drums":
+                continue
+
+            mono = buf.mean(axis=1) if buf.ndim == 2 else buf
+            active = np.abs(mono) > 1e-4
+            if int(active.sum()) < 100:
+                continue
+            rms = float(np.sqrt((mono[active] ** 2).mean()))
+            if rms < 1e-5:
+                continue
+
+            gain = target_rms / rms
+            peak = float(np.abs(buf).max())
+            if peak > 1e-5:
+                # не даём пику уйти выше peak_limit
+                gain = min(gain, peak_limit / peak)
+            gain = max(0.25, min(6.0, gain))
+
+            np.multiply(buf, float(gain), out=buf)
+            
     def render_split_layers(
         self,
         song: Song,
@@ -318,22 +368,100 @@ class SynthEngine:
         return buf
     
     def render_all_tracks_1x(self, song: Song, master_gain: float = 0.85) -> dict[int, np.ndarray]:
-        """Рендерит каждую дорожку песни в отдельный стереобуфер (1.0x) для мгновенного микширования и тайм-стретча."""
+        """Рендерит каждую дорожку в отдельный буфер, загружая SF2 один раз."""
         total = song.total_samples()
         if total <= 0:
             return {}
         result: dict[int, np.ndarray] = {}
-        for tr in song.tracks:
-            if self._has_valid_sf2():
-                buf = _render_tsf_region(
-                    song, self.user_bank_path, 0, total, speed_factor=1.0,  # type: ignore[arg-type]
-                    include_tracks={tr.index}, ignore_track_gain=True,
-                )
-            else:
+
+        if self._has_valid_sf2():
+            import tinysoundfont
+            synth = tinysoundfont.Synth(samplerate=song.sample_rate)
+            sfid = synth.sfload(self.user_bank_path)
+            try:
+                for tr in song.tracks:
+                    buf = self._render_tsf_single_with_synth(
+                        song, synth, sfid, total, tr.index
+                    )
+                    buf *= float(master_gain)
+                    result[tr.index] = buf
+            finally:
+                try:
+                    synth.delsynth()
+                except Exception:
+                    pass
+        else:
+            for tr in song.tracks:
                 buf = _render_karplus_region(
                     song, 0, total, speed_factor=1.0,
                     include_tracks={tr.index}, ignore_track_gain=True,
                 )
-            buf *= float(master_gain)
-            result[tr.index] = buf
+                buf *= float(master_gain)
+                result[tr.index] = buf
+
+        if self.auto_balance:
+            self._auto_balance(result, song)
         return result
+
+    def _render_tsf_single_with_synth(self, song: Song, synth, sfid, target_len: int, track_index: int) -> np.ndarray:
+        """Рендер одной дорожки через уже загруженный Synth (без повторного sfload)."""
+        events: list[tuple[int, int, str, int, int, int]] = []
+        for track in song.tracks:
+            if track.index != track_index:
+                continue
+            is_drum = track.instrument_role == "drums"
+            ch = 9 if is_drum else (track.index if track.index < 9 else min(15, track.index + 1))
+            bank = 128 if is_drum else 0
+            prog = 0 if is_drum else max(0, min(127, int(track.program)))
+
+            try:
+                synth.program_select(ch, sfid, bank, prog)
+            except Exception:
+                try:
+                    synth.program_select(ch, sfid, 0, 0)
+                except Exception:
+                    pass
+
+            synth.control_change(ch, 7, 115)
+            if not is_drum:
+                synth.pitchbend_range(ch, 2.0)
+                synth.pitchbend(ch, 8192)
+
+            for m in track.measures:
+                for beat in m.beats:
+                    if beat.is_rest or not beat.notes:
+                        continue
+                    for note in beat.notes:
+                        on_pos = max(0, int(note.start_sample))
+                        off_pos = min(target_len - 1, on_pos + max(32, int(note.duration_sample)))
+                        if on_pos >= target_len:
+                            continue
+                        midi = note_to_midi(track, note)
+                        vel = 48 if note.technique == Technique.DEAD_NOTE else max(1, min(127, note.velocity))
+                        bend_val = 8192
+                        if note.technique == Technique.BEND and note.bend_semitones > 0:
+                            bend_val = min(16383, int(8192 + (min(2.0, note.bend_semitones) / 2.0) * 8191))
+                        if not is_drum:
+                            events.append((on_pos, 1, "bend", ch, bend_val, 0))
+                        events.append((on_pos, 2, "on", ch, midi, vel))
+                        events.append((off_pos, 0, "off", ch, midi, 0))
+
+        events.sort(key=lambda e: (e[0], e[1]))
+        mix = np.zeros((target_len, 2), dtype=np.float32)
+        cursor, ev_idx, total_ev = 0, 0, len(events)
+        while cursor < target_len:
+            next_pos = max(cursor, min(target_len, events[ev_idx][0] if ev_idx < total_ev else target_len))
+            if next_pos > cursor:
+                raw = synth.generate(next_pos - cursor)
+                mix[cursor:next_pos] = np.frombuffer(raw, dtype=np.float32).reshape(-1, 2)
+                cursor = next_pos
+            while ev_idx < total_ev and events[ev_idx][0] <= cursor:
+                _pos, _prio, act, ch, a1, a2 = events[ev_idx]
+                if act == "on":
+                    synth.noteon(ch, a1, a2)
+                elif act == "off":
+                    synth.noteoff(ch, a1)
+                elif act == "bend":
+                    synth.pitchbend(ch, a1)
+                ev_idx += 1
+        return mix
