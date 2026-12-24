@@ -41,7 +41,7 @@ tree.txt
 # test_render_drums.py
 ai_tools/
 
-# Fixtures — copyrighted tabulatures, not for public distribution.
+# Fixtures ï¿½ copyrighted tabulatures, not for public distribution.
 # Kept locally for parser tests only.
 tests/fixtures/*.gp3
 tests/fixtures/*.gp4
@@ -49,3 +49,11 @@ tests/fixtures/*.gp5
 tests/fixtures/*.gpx
 tests/fixtures/*.gp
 tests/fixtures/*.gtp
+
+# Build artifacts
+dist/
+build/
+*.spec
+*.exe
+*.pkg
+.vscode/
