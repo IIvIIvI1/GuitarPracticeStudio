@@ -72,3 +72,13 @@ storage/perf_log.jsonl
 .clinerules/
 .clinrulse/
 AI_Roadmap.md
+
+# Personal IDE & AI workflow docs
+.clinerules/
+.clinrulse/
+.vscode/
+AI_Roadmap.md
+ARCHITECTURE.md
+ROADMAP.md
+*session*.md
+*session*.txt
