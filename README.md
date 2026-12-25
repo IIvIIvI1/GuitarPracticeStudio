@@ -1,60 +1,87 @@
-# v2 — experimental. Свой рендерер табов + синхронизация MP3
-# 🎸 Guitar Practice Studio
+# 🎸 Guitar Practice Studio (GPS STUDIO) v2.0
 
-**Language:** English | [Русский](#-guitar-practice-studio-русская-версия)
+**Language:** [English](#-english) | [Русский](#-русский)
 
-A desktop guitar practice trainer built with Python (PySide6 + WASAPI + TinySoundFont) for daily rehearsal of Guitar Pro tablatures (`.gp3`, `.gp4`, `.gp5`, `.gpx`, `.gp`) and built-in technical etudes.
+> **v2.0** — A fast, native 60 FPS desktop guitar practice trainer built with Python (PySide6 + WASAPI + TinySoundFont). Focused on deliberate daily practice without game gimmicks, 3D clutter, or bloated DAW menus.
 
-## ✨ Key Features
-
-* **60 FPS Scrolling Tabs + Interactive Fretboard:** Smooth real-time playback with highlights for current and upcoming positions, bends, slides, and legato.
-* **Pitch-Preserving Slowdown (WSOLA Time-Stretch):** Change playback speed (`½`, `-5 / +5 BPM`, `Orig.`) without lowering guitar pitch.
-* **Smart `A–B` Loop & Deliberate Tempo Ramp:**
-  * `+1 bar` lead-in before the loop and drumstick count-in matched to the exact time signature (`3/4`, `4/4`, `6/8`).
-  * Automatic `+5 BPM` tempo increase only after two confirmed clean passes (`✓ Clean 2/2`), plus retry counter and manual hard-spot bookmarks (`M`).
-* **Listen → Play Mode:** Alternates passes automatically (Pass 1 — full 100% part, Pass 2 — quiet 30% guide or backing track).
-* **Guitar Mode (`G`):** Distraction-free stage layout maximizing tab visibility, showing only active notes on the fretboard, and protecting `Esc` from accidentally clearing your loop.
-* **Exercise System (`.gsp`) & Bilingual UI (`EN / RU`):** Save phrases with custom tempo and notes, resume in one click, and switch interface language on the fly.
-* **Built-in Warmups & Etudes:** Chromatic `1–2–3–4`, Spider walk, all 5 pentatonic boxes, blues scale with `♭5`, and classical etudes ready out of the box.
-
-## 🚀 Quick Start
-
-1. **Windows Executable (No Python required):** Download `GuitarPracticeStudio.exe` from the [Releases](https://github.com) page and double-click to run.
-2. **From Source:**
-   * Clone repository: `git clone https://github.com`
-   * Install dependencies: `pip install -r requirements.txt`
-   * Run: `python main.py`
-   * *(Optional)* Load any `.sf2` SoundFont bank via **⚙️ Audio** for studio instrument tone.
-
-## ☕ Support the Project
-
-👉 **[Support on DonationPay](https://donatepay.ru/don/1547978)**
-
-## ⚖️ License
-
-Licensed under the **GNU Affero General Public License v3.0 (GNU AGPL-3.0)**. All derivative works and network deployments must remain open-source under AGPL-3.0. See [LICENSE](LICENSE).
+<!-- Replace the line below with a real screenshot once B5 is finished:
+![Guitar Practice Studio UI](docs/preview.png)
+-->
 
 ---
 
-## 🇷🇺 Русская версия
+## 🇬🇧 English
 
-Настольный гитарный тренажёр на Python для разбора табулатур Guitar Pro и ежедневной практики.
+### ✨ Core Capabilities
+* **All Major Tab Formats:** Opens `.gp3`, `.gp4`, `.gp5`, `.gpx` (BCFZ/BCFS), `.gp`, and `.gtp` files with full repeat and alternate-ending unfolding.
+* **Live SoundFont Audio (SF2):** Low-latency WASAPI playback at 48 kHz using a single `TinySoundFont` engine with dedicated percussion channel mapping.
+* **60 FPS Scrolling Tabs & Interactive Fretboard:** Hardware-friendly `QPainter` rendering with playhead glow, note afterglow, string color coding, and section bookmarks.
+* **Pitch-Preserving Slowdown (WSOLA):** Slow down tricky riffs without altering guitar pitch, plus fast resampling for full-track previews.
+* **Smart A–B Loop & Count-In Trainer:** Loop any bar range with customizable count-in (metronome clicks or musical pre-roll from the previous bar) and first-pass-only or every-pass ramp options.
+* **Distraction-Free Focus Mode (`F11` / `Esc`):** Hides control cards so you can focus purely on the fretboard and tabs.
+* **Non-Destructive Tab Edits & Bilingual UI:** Edit frets/strings safely without corrupting original files, and switch between **EN** and **RU** on the fly.
+
+### 🗺️ Development Roadmap
+* **Done — Core & Audio Engine:** 6-format parser, SF2 synth engine, WSOLA time-stretch, thread-safe transport, and automated `unittest` suite.
+* **Done — Studio Dark UI & SVG Iconography:** Warm low-fatigue dark palette, vector icon set, streamlined header, and loop zone visualization.
+* **In Progress — 60 FPS Polish & Smart Loop Ramp:** Playhead glow, fretboard afterglow, song section markers, count-in/pre-roll trainer, and Focus Mode (`F11`/`Esc`).
+* **Next — Backing Track Sync & Transpose:** MP3/WAV alignment with timeline anchoring, volume crossfade, loop slowdown, and pitch transpose (`-6..+6` semitones).
+* **Planned — Dedicated Drum Kit & Interactive Practice Feedback:** Separate drum SF2 bank slot, live guitar audio input calibration, rhythm timing feedback (`Early / On Time / Late`), and spaced-repetition etude generator.
+
+### 🚀 Quick Start
+1. **Windows Executable (Recommended):** Download the latest release archive from the [Releases](../../releases) section, extract it, and run `GuitarPracticeStudio.exe`.
+2. **From Source (Python 3.11 / 3.12):**
+   ```bash
+   git clone https://github.com
+   cd GuitarPracticeStudio
+   pip install -r requirements.txt
+   python main.py
+   ```
+   *(Place your `.sf2` SoundFont bank into `storage/user_bank.sf2` or select one in settings.)*
+
+### ☕ Support & Community
+* **YouTube Channel:** [https://youtube.com](www.youtube.com/@IIvIIvIIGUITAR)
+* **Support the Project:** [DonationPay](donatepay.ru/don/1547978)
+
+### ⚖️ License
+Licensed under **GNU AGPL-3.0**. See [LICENSE](LICENSE) for details.
+
+---
+
+## 🇷🇺 Русский
+
+> **v2.0** — Быстрый нативный десктопный тренажёр (60 FPS) для ежедневного разбора гитарных партий по табулатурам с живым звуком (SF2). Никаких 3D-игр, очков и перегруженных меню DAW — только удобный студийный инструмент для занятий.
 
 ### ✨ Основные возможности
-* **Дорожка табов + гриф:** плавная прокрутка в 60 FPS с подсветкой нот и приёмов игры.
-* **Замедление без потери строя:** изменение темпа (`½`, `-5 / +5 BPM`) с сохранением высоты нот (WSOLA).
-* **Умная петля `A–B`:** подвод `+1 такт`, отсчёт палочек в размере такта (`3/4`, `4/4`, `6/8`) и рост темпа на `+5 BPM` после двух чистых проходов.
-* **Режим «Послушать → Сыграть»:** чередование проходов (1-й круг — 100%, 2-й круг — 30% или минус).
-* **Режим «За гитарой» (`G`) и языки (`RU / EN`):** крупный вид табов, фокус грифа на текущих нотах, защита `Esc` и мгновенное переключение интерфейса.
-* **Упражнения (`.gsp`) и встроенные этюды:** сохранение фраз, кнопка `▶ Продолжить`, хроматика, все 5 боксов пентатоники, блюз и этюды.
+* **Поддержка 6 форматов табулатур:** открывает `.gp3`, `.gp4`, `.gp5`, `.gpx` (BCFZ/BCFS), `.gp` и `.gtp` с корректным разворотом реприз и вольт.
+* **Живой звук через SoundFont (SF2):** вывод звука через WASAPI (48 кГц) на базе `TinySoundFont` с поддержкой ударных партий.
+* **Плавная дорожка табов и гриф (60 FPS):** оптимизированная отрисовка на `QPainter` со свечением курсора, затуханием отзвучавших нот, цветовой кодировкой струн и закладками секций песни.
+* **Замедление без искажения высоты тона (WSOLA):** отрабатывайте сложные пассажи в медленном темпе без «плывущего» строя.
+* **Умная петля A–B и разгон (Count-in / Pre-roll):** зацикливание любого участка с отсчётом метронома или музыкальным подводом по предыдущему такту (только на первом круге или на каждом повторе).
+* **Режим фокуса (`F11` / `Esc`):** скрывает нижние панели управления, оставляя на экране только табулатуру и гриф.
+* **Безопасные правки табов и двуязычный интерфейс:** редактирование аппликатур без перезаписи исходного файла и мгновенное переключение **RU / EN**.
 
-### 🚀 Запуск
-1. **Готовый `.exe` (без установки Python):** скачайте архив или `.exe` из раздела **Releases** справа и запустите.
-2. **Из исходного кода:**
-   * Клонируйте репозиторий, установите зависимости через `pip install -r requirements.txt` и запустите `python main.py`.
+### 🗺️ План развития (Roadmap)
+* **Готово — Ядро и звуковой движок:** парсер 6 форматов GP, синтезатор SF2, замедление WSOLA, потокобезопасный транспорт и базовые автотесты (`unittest`).
+* **Готово — Студийный интерфейс и векторные иконки:** тёплая тёмная палитра без усталости для глаз, SVG-иконки, разгруженная шапка и подсветка петли.
+* **В работе — Полировка 60 FPS и умный разгон петли:** свечение курсора, послесвечение нот на грифе, закладки секций песни, отсчёт Count-in / Pre-roll и Режим фокуса (`F11`/`Esc`).
+* **Далее — Синхронизация с MP3/WAV и транспонирование:** привязка минусовок к сетке тактов, баланс громкости «Синтезатор / Оригинал», замедление MP3 на петле и смена строя (`-6..+6` полутонов).
+* **В планах — Отдельный банк ударных и интерактивный «Учитель»:** второй слот для ударного SF2-банка, калибровка гитарного входа (AudioIn), диагностика попадания в ритм («Раньше / Точно / Позже») и генератор подводящих упражнений.
+
+### 🚀 Быстрый запуск
+1. **Готовая сборка для Windows (без установки Python):** скачайте архив из раздела [Releases](../../releases), распакуйте и запустите `GuitarPracticeStudio.exe`.
+2. **Запуск из исходного кода (Python 3.11 / 3.12):**
+   ```bash
+   git clone https://github.com
+   cd GuitarPracticeStudio
+   pip install -r requirements.txt
+   python main.py
+   ```
+   *(Положите звуковой банк `.sf2` в `storage/user_bank.sf2` или выберите его в настройках программы.)*
 
 ### ☕ Поддержать проект
-* Страница автора на **https://donatepay.ru/don/1547978**: добавьте сюда вашу ссылку из старого README.
+* **YouTube-канал:** [https://youtube.com](https://www.youtube.com/@IIvIIvIIGUITAR)
+* **Поддержать разработку:** [DonationPay](donatepay.ru/don/1547978)
 
 ### ⚖️ Лицензия
-Проект открыт под лицензией **GNU AGPL-3.0**. Подробности — в файле `LICENSE`.
+Проект распространяется под лицензией **GNU AGPL-3.0**. Подробности в файле [LICENSE](LICENSE).
