@@ -207,6 +207,7 @@ class AppStorage:
         if session.loops_run == 0 and not session.stumble_marks:
             return None
         stamp = datetime.now(timezone.utc).astimezone().strftime("%Y%m%d_%H%M%S")
+        os.makedirs(self.sessions_dir, exist_ok=True)
         out_path = os.path.join(self.sessions_dir, f"session_{stamp}.json")
         payload = {
             "started_at": session.started_at.isoformat(),
@@ -215,6 +216,10 @@ class AppStorage:
             "loops_run": session.loops_run,
             "stumble_marks": [asdict(m) for m in session.stumble_marks],
         }
+        with open(out_path, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+        return out_path
+
     def _tab_edits_path(self) -> str:
         return os.path.join(self.storage_dir, "tab_edits.json")
 

@@ -69,6 +69,9 @@ storage/perf_log.jsonl
 # Пользовательские логи сессий (личные данные, не в публичный репозиторий)
 storage/sessions/*.json
 
+# Последняя папка с табами (локальный путь пользователя)
+storage/tabs_dir.json
+
 # Local Cline rules & roadmap
 .clinerules/
 .clinrulse/
