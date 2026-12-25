@@ -72,6 +72,9 @@ storage/sessions/*.json
 # Последняя папка с табами (локальный путь пользователя)
 storage/tabs_dir.json
 
+# Индекс упражнений (содержит локальные пути пользователя source_path)
+storage/exercises/index.json
+
 # Local Cline rules & roadmap
 .clinerules/
 .clinrulse/

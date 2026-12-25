@@ -49,6 +49,16 @@ class Measure:
 
 
 @dataclass(slots=True)
+class SectionMark:
+    """Закладка секции песни (Intro / Verse / Chorus …) — B5.3."""
+
+    measure_index: int      # индекс такта в раскрытой аранжировке (0-based)
+    title: str = ""         # «Intro», «Куплет 1», …
+    letter: str = ""        # буква секции A/B/C из Guitar Pro 7+ (часто пусто)
+    start_sample: int = 0   # начало такта в сэмплах
+
+
+@dataclass(slots=True)
 class Track:
     index: int
     name: str
@@ -68,6 +78,7 @@ class Song:
     tracks: list[Track] = field(default_factory=list)
     is_expanded: bool = False  # Флаг разворота вольт и повторов (Р-2)
     import_warnings: list[str] = field(default_factory=list)
+    sections: list[SectionMark] = field(default_factory=list)  # B5.3: маркеры секций
 
     def total_samples(self) -> int:
         if not self.is_expanded:

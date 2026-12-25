@@ -109,6 +109,100 @@ def track_to_view_segments(song: Song, track: Track):
     return segments, beat_offsets, sample_starts
 
 
+def sections_to_minimap(song: Song, track: Track, segments: list[dict], sample_starts: list[int]) -> list[dict]:
+    """B5.3: секции песни -> плашки мини-карты, нормализованные по ДЛИТЕЛЬНОСТИ (в сэмплах).
+
+    Каждая запись результата:
+      title        — название секции («Intro», «Verse», «Chorus» …),
+      letter       — буква секции A/B/C (может быть пустой),
+      start_ratio  — начало секции в долях [0..1] от длительности песни,
+      end_ratio    — конец секции (начало следующей или 1.0),
+      seg_index    — индекс сегмента, на который нужно прыгнуть по клику,
+      start_measure / end_measure — диапазон тактов (для отладки и тултипов).
+    """
+    try:
+        total = int(song.total_samples())
+    except Exception:
+        return []
+    if total <= 0:
+        return []
+
+    raw_sections = list(getattr(song, "sections", None) or [])
+    if not raw_sections:
+        return []
+
+    measures = list(getattr(track, "measures", None) or [])
+    n_measures = len(measures)
+    starts = [int(s) for s in (sample_starts or [])]
+
+    items: list[dict] = []
+    for sec in raw_sections:
+        title = str(getattr(sec, "title", "") or "").strip()
+        if not title:
+            continue
+        m_idx = int(getattr(sec, "measure_index", 0) or 0)
+        if n_measures and not (0 <= m_idx < n_measures):
+            continue
+        if n_measures:
+            start_s = int(measures[m_idx].start_sample)
+        else:
+            start_s = int(getattr(sec, "start_sample", 0) or 0)
+        items.append(
+            {
+                "title": title,
+                "letter": str(getattr(sec, "letter", "") or "").strip(),
+                "measure_index": m_idx,
+                "start_s": max(0, min(total, start_s)),
+            }
+        )
+
+    if not items:
+        return []
+
+    items.sort(key=lambda it: (it["start_s"], it["measure_index"]))
+    kept: list[dict] = []
+    for it in items:
+        if kept and it["start_s"] == kept[-1]["start_s"]:
+            continue  # два маркера на одном такте — оставляем первый
+        kept.append(it)
+
+    last_measure = max(0, n_measures - 1)
+    out: list[dict] = []
+    for i, it in enumerate(kept):
+        start_s = it["start_s"]
+        end_s = kept[i + 1]["start_s"] if (i + 1) < len(kept) else total
+        start_ratio = max(0.0, min(1.0, start_s / float(total)))
+        end_ratio = max(0.0, min(1.0, end_s / float(total)))
+        if end_ratio <= start_ratio:
+            continue
+
+        seg_index = 0
+        if starts:
+            seg_index = len(starts) - 1
+            for j, s in enumerate(starts):
+                if s >= start_s:
+                    seg_index = j
+                    break
+
+        if (i + 1) < len(kept):
+            end_measure = max(it["measure_index"], kept[i + 1]["measure_index"] - 1)
+        else:
+            end_measure = max(it["measure_index"], last_measure)
+
+        out.append(
+            {
+                "title": it["title"],
+                "letter": it["letter"],
+                "start_ratio": start_ratio,
+                "end_ratio": end_ratio,
+                "seg_index": seg_index,
+                "start_measure": it["measure_index"],
+                "end_measure": end_measure,
+            }
+        )
+    return out
+
+
 def sample_to_segment_and_beat(
     sample_pos: int, sample_starts: list[int], beat_offsets: list[float], segments: list[dict]
 ) -> tuple[int, float]:

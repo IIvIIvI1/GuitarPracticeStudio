@@ -7,7 +7,7 @@ import zlib
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 
-from core.models import Beat, Measure, Note, Song, Technique, Track
+from core.models import Beat, Measure, Note, SectionMark, Song, Technique, Track
 
 PPQ = 960
 STANDARD_TUNING = [64, 59, 55, 50, 45, 40]
@@ -39,6 +39,8 @@ class RawMeasureHeader:
     is_repeat_open: bool = False
     repeat_close: int = 0
     repeat_alternative: int = 0
+    section_title: str = ""    # B5.3: название секции (Intro / Verse / Chorus …)
+    section_letter: str = ""   # B5.3: буква секции A/B/C (Guitar Pro 7+)
 
 
 @dataclass(slots=True)
@@ -145,6 +147,20 @@ def build_song(raw: RawScore, sample_rate: int) -> Song:
         measure_timeline.append((raw_m_idx, hdr, cur_sample, dur_samples, active_tempo))
         cur_sample += dur_samples
 
+    # B5.3: закладки секций — по одной на каждый раскрытый такт с маркером
+    # (при развороте реприз маркер повторяется на каждом круге — так и нужно для навигации)
+    sections: list[SectionMark] = []
+    for exp_idx, (raw_m_idx, hdr, m_start, _m_dur, _m_tempo) in enumerate(measure_timeline):
+        if hdr.section_title:
+            sections.append(
+                SectionMark(
+                    measure_index=exp_idx,
+                    title=hdr.section_title,
+                    letter=hdr.section_letter,
+                    start_sample=m_start,
+                )
+            )
+
     out_tracks: list[Track] = []
     for r_tr in raw.tracks:
         out_measures: list[Measure] = []
@@ -235,6 +251,7 @@ def build_song(raw: RawScore, sample_rate: int) -> Song:
         sample_rate=sr,
         tracks=out_tracks,
         is_expanded=True,
+        sections=sections,
     )
 
 
@@ -256,6 +273,37 @@ def _fix_cp1251(text: str | None) -> str:
         return text.encode("latin1").decode("cp1251")
     except Exception:
         return text
+
+
+def _legacy_marker_title(marker) -> str:
+    """B5.3: название секции из MeasureHeader.marker (gp3/gp4/gp5/.gtp)."""
+    if marker is None:
+        return ""
+    raw = getattr(marker, "title", "") or ""
+    return _fix_cp1251(str(raw)).strip()
+
+
+def _gpif_section_marker(master_bar_el) -> tuple[str, str]:
+    """B5.3: (letter, title) из <MasterBar><Section><Letter/><Text/>… (GP7/GP8 GPIF)."""
+    if master_bar_el is None:
+        return "", ""
+    sec_el = None
+    for child in list(master_bar_el):
+        tag = child.tag if isinstance(child.tag, str) else ""
+        if tag.rsplit("}", 1)[-1] == "Section":
+            sec_el = child
+            break
+    if sec_el is None:
+        return "", ""
+
+    def _child_text(name: str) -> str:
+        for child in list(sec_el):
+            tag = child.tag if isinstance(child.tag, str) else ""
+            if tag.rsplit("}", 1)[-1] == name:
+                return (child.text or "").strip()
+        return ""
+
+    return _child_text("Letter"), _child_text("Text")
 
 
 def _gp_beat_ticks(beat) -> int:
@@ -399,6 +447,7 @@ def _parse_gp345_to_raw(path: str) -> RawScore:
                 is_repeat_open=bool(getattr(h, "isRepeatOpen", False)),
                 repeat_close=int(getattr(h, "repeatClose", 0) or 0),
                 repeat_alternative=int(getattr(h, "repeatAlternative", 0) or 0),
+                section_title=_legacy_marker_title(getattr(h, "marker", None)),
             )
         )
 
@@ -1009,6 +1058,8 @@ def _parse_gpx_gp_to_raw(path: str) -> RawScore:
                 except ValueError:
                     pass
 
+        sec_letter, sec_title = _gpif_section_marker(mb)
+
         raw_headers.append(
             RawMeasureHeader(
                 index=m_idx,
@@ -1017,6 +1068,8 @@ def _parse_gpx_gp_to_raw(path: str) -> RawScore:
                 is_repeat_open=rep_open,
                 repeat_close=rep_close,
                 repeat_alternative=rep_alt,
+                section_title=sec_title,
+                section_letter=sec_letter,
             )
         )
 

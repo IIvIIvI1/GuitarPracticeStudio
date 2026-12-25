@@ -206,7 +206,8 @@ class AppStorage:
     def save_practice_session(self, session: PracticeSession) -> str | None:
         if session.loops_run == 0 and not session.stumble_marks:
             return None
-        stamp = datetime.now(timezone.utc).astimezone().strftime("%Y%m%d_%H%M%S")
+        # Микросекунды в имени файла: два сохранения в одну секунду не перезатрут друг друга
+        stamp = datetime.now(timezone.utc).astimezone().strftime("%Y%m%d_%H%M%S_%f")
         os.makedirs(self.sessions_dir, exist_ok=True)
         out_path = os.path.join(self.sessions_dir, f"session_{stamp}.json")
         payload = {

@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -36,6 +37,11 @@ class SessionStorageTests(unittest.TestCase):
 
         self.assertIsNotNone(out_path, "сохранённая сессия должна вернуть путь к файлу")
         self.assertTrue(os.path.isfile(out_path), "файл сессии должен существовать на диске")
+        self.assertRegex(
+            os.path.basename(out_path),
+            r"^session_\d{8}_\d{6}_\d{6}\.json$",
+            "имя файла должно содержать микросекунды (защита от перезаписи в одну секунду)",
+        )
         self.assertEqual(
             os.path.dirname(os.path.abspath(out_path)),
             os.path.abspath(self.storage.sessions_dir),
@@ -57,6 +63,25 @@ class SessionStorageTests(unittest.TestCase):
         # Пустая сессия (нет кругов и нет срывов) не создаёт файл
         empty = PracticeSession(started_at=datetime(2026, 12, 25, 21, 0, 0), song_ref="demo.gp5")
         self.assertIsNone(self.storage.save_practice_session(empty))
+
+    def test_two_saves_in_a_row_write_two_files(self):
+        """Два сохранения подряд (в пределах одной секунды) создают два разных файла."""
+        session = PracticeSession(
+            started_at=datetime(2026, 12, 25, 21, 0, 0),
+            song_ref="demo.gp5",
+            loops_run=2,
+        )
+        first = self.storage.save_practice_session(session)
+        second = self.storage.save_practice_session(session)
+
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+        self.assertNotEqual(
+            os.path.abspath(first),
+            os.path.abspath(second),
+            "второе сохранение не должно перезатирать первое (нужны микросекунды в имени)",
+        )
+        self.assertTrue(os.path.isfile(first) and os.path.isfile(second))
 
 
 if __name__ == "__main__":

@@ -37,7 +37,7 @@ from storage.exercise_store import ExerciseStore, compute_file_sha256 as _sha256
 from ui.i18n import load_lang, save_lang, tr
 from ui.icons import ensure_icon_files, icon
 from ui.settings_dialog import SettingsDialog
-from ui.song_adapter import sample_to_segment_and_beat, track_to_view_segments
+from ui.song_adapter import sample_to_segment_and_beat, sections_to_minimap, track_to_view_segments
 from ui.widgets.fretboard_widget import FretboardWidget
 from ui.widgets.minimap_widget import MinimapWidget
 from ui.widgets.mixer_widget import MixerWidget
@@ -702,6 +702,8 @@ class MainWindow(QMainWindow):
         # ===== Мини-карта =====
         self.minimap = MinimapWidget()
         self.minimap.seekSegment.connect(self._jump_to_segment)
+        self.minimap.seekSection.connect(self._jump_to_segment)
+        self.minimap.loopRangeSelected.connect(self._on_minimap_loop_range)
         main_lay.addWidget(self.minimap)
 
         # ===== Дорожки табов (A и B) =====
@@ -1860,7 +1862,11 @@ class MainWindow(QMainWindow):
             self.total_beats = self.beat_offsets[-1] + last_seg.get("step_beats", last_seg["duration"])
         else:
             self.total_beats = 0.0
-        self.minimap.set_song_data(self.segments)
+        # B5.3: секции песни (Intro/Verse/Chorus) — плашки над мини-картой, нормализованные по длительности
+        self.minimap.set_song_data(
+            self.segments,
+            sections_to_minimap(song, tr_obj, self.segments, self.sample_starts),
+        )
         if tr_obj.instrument_role == "drums":
             self.scrolltrack.set_string_labels(["1 BD", "2 SD", "3 HH", "4 OH", "5 T1", "6 T2"])
         else:
@@ -2108,6 +2114,24 @@ class MainWindow(QMainWindow):
         bar_w = "Bars" if self.lang == "en" else "Такты"
         lead_txt = f" (+{self.lead_in_bars})" if self.lead_in_bars > 0 else ""
         self.loop_status_lbl.setText(f"{bar_w} {self.loop_m_start + 1}–{self.loop_m_end + 1}{lead_txt}")
+
+    def _on_minimap_loop_range(self, seg_a: int, seg_b: int) -> None:
+        """B5.3: перетаскивание в теле мини-карты задаёт петлю A–B по тактам."""
+        if not self.segments:
+            return
+        a = max(0, min(int(seg_a), len(self.segments) - 1))
+        b = max(0, min(int(seg_b), len(self.segments) - 1))
+        if b < a:
+            a, b = b, a
+        m_first = int(self.segments[a].get("measure_idx", 0))
+        m_last = int(self.segments[b].get("measure_idx", 0))
+        self.loop_m_start = m_first
+        self.loop_m_end = max(m_first, m_last)
+        self.loop_active = True
+        self.reference_bpm = self._get_measure_bpm(self.loop_m_start)
+        self._update_speed_label()
+        self._sync_minimap_loop_visuals()
+        self._apply_transport_settings()
 
     def _on_set_loop_a(self) -> None:
         if not self.segments:
