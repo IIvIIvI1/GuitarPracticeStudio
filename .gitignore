@@ -57,16 +57,17 @@ build/
 *.exe
 *.pkg
 .vscode/
-Add-Content .gitignore @"
 
 # One-off dev scripts (do not commit)
 /check_*.py
 /test_wsola.py
 /test_render_drums.py
-"@
 
 # Perf-лог замеров FPS/CPU (B5.2)
 storage/perf_log.jsonl
+
+# Пользовательские логи сессий (личные данные, не в публичный репозиторий)
+storage/sessions/*.json
 
 # Local Cline rules & roadmap
 .clinerules/

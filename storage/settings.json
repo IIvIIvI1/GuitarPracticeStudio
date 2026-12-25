@@ -3,9 +3,9 @@
   "hostapi": "Windows WASAPI",
   "sample_rate": 48000,
   "blocksize": 256,
-  "tabs_dir": "C:\\Users\\дажацкдбдк\\Desktop\\Табы",
+  "tabs_dir": "",
   "audio": {
-    "device_name": "Динамики / головные телефоны (Realtek Audio)",
+    "device_name": "",
     "hostapi": "Windows WASAPI",
     "sample_rate": 48000,
     "blocksize": 256
