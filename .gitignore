@@ -64,3 +64,11 @@ Add-Content .gitignore @"
 /test_wsola.py
 /test_render_drums.py
 "@
+
+# Perf-лог замеров FPS/CPU (B5.2)
+storage/perf_log.jsonl
+
+# Local Cline rules & roadmap
+.clinerules/
+.clinrulse/
+AI_Roadmap.md
