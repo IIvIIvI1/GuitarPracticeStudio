@@ -40,8 +40,8 @@
    *(Place your `.sf2` SoundFont bank into `storage/user_bank.sf2` or select one in settings.)*
 
 ### ☕ Support & Community
-* **YouTube Channel:** [https://youtube.com](www.youtube.com/@IIvIIvIIGUITAR)
-* **Support the Project:** [DonationPay](donatepay.ru/don/1547978)
+* **YouTube Channel:** [https://www.youtube.com/@IIvIIvIIGUITAR](https://youtube.com)
+* **Support the Project:** [donatepay.ru/don/1547978](DonationPay)
 
 ### ⚖️ License
 Licensed under **GNU AGPL-3.0**. See [LICENSE](LICENSE) for details.
@@ -80,8 +80,8 @@ Licensed under **GNU AGPL-3.0**. See [LICENSE](LICENSE) for details.
    *(Положите звуковой банк `.sf2` в `storage/user_bank.sf2` или выберите его в настройках программы.)*
 
 ### ☕ Поддержать проект
-* **YouTube-канал:** [https://youtube.com](https://www.youtube.com/@IIvIIvIIGUITAR)
-* **Поддержать разработку:** [DonationPay](donatepay.ru/don/1547978)
+* **YouTube-канал:** [https://www.youtube.com/@IIvIIvIIGUITAR](https://youtube.com)
+* **Поддержать разработку:** [donatepay.ru/don/1547978](DonationPay)
 
 ### ⚖️ Лицензия
 Проект распространяется под лицензией **GNU AGPL-3.0**. Подробности в файле [LICENSE](LICENSE).
