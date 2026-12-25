@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import bisect
 import math
-from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPen
+from PySide6.QtCore import Qt, QPointF, QRect, QRectF, QTimer, Signal
+from PySide6.QtGui import QBrush, QColor, QFont, QLinearGradient, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
 # Единая приглушённая тёплая палитра струн (совпадает с fretboard_widget)
@@ -34,6 +34,7 @@ class ScrollTrackWidget(QWidget):
 
     RULER_H = 32.0
     BASE_PX_PER_BEAT = 100.0
+    PH_GLOW_HALF_W = 22.0
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -83,10 +84,20 @@ class ScrollTrackWidget(QWidget):
         self._c_border = QColor("#241e1a")
         self._c_ruler = QColor("#1a1613")
         self._c_ruler_line = QColor("#2a231e")
-        self._c_ph_glow_act = QColor(16, 185, 129, 34)
-        self._c_ph_glow_idle = QColor(226, 180, 95, 12)
+        # Кэшированные градиенты ореола playhead (локальные координаты 0..44)
+        self._ph_grad_act = QLinearGradient(0.0, 0.0, self.PH_GLOW_HALF_W * 2.0, 0.0)
+        self._ph_grad_act.setColorAt(0.00, QColor(16, 185, 129, 0))
+        self._ph_grad_act.setColorAt(0.30, QColor(16, 185, 129, 45))
+        self._ph_grad_act.setColorAt(0.50, QColor(16, 185, 129, 51))
+        self._ph_grad_act.setColorAt(0.70, QColor(16, 185, 129, 45))
+        self._ph_grad_act.setColorAt(1.00, QColor(16, 185, 129, 0))
+        self._ph_grad_idle = QLinearGradient(0.0, 0.0, self.PH_GLOW_HALF_W * 2.0, 0.0)
+        self._ph_grad_idle.setColorAt(0.00, QColor(226, 180, 95, 0))
+        self._ph_grad_idle.setColorAt(0.50, QColor(226, 180, 95, 18))
+        self._ph_grad_idle.setColorAt(1.00, QColor(226, 180, 95, 0))
         self._c_bar_text = QColor("#d8cfc4")
         self._c_act_fill = QColor("#10b981")
+        self._c_act_core = QColor("#34d399")
         self._c_act_text = QColor("#041f14")
         self._c_played_fill = QColor("#1c1815")
         self._c_played_border = QColor("#342c26")
@@ -109,6 +120,7 @@ class ScrollTrackWidget(QWidget):
         self._pen_str_thin = QPen(QColor("#2f2722"), 1.2)
         self._pen_str_thick = QPen(QColor("#2f2722"), 2.0)
         self._pen_act_border = QPen(QColor("#f5eee6"), 2.0)
+        self._pen_act_halo = QPen(QColor(16, 185, 129, 90), 2.0)
         self._pen_hover_border = QPen(self._c_hover_border, 2.0)
         self._pen_sel_border = QPen(self._c_sel_border, 3.0)
 
@@ -116,6 +128,11 @@ class ScrollTrackWidget(QWidget):
     def playhead_x(self) -> float:
         w = max(560.0, float(self.width()))
         return min(360.0, max(220.0, w * 0.20))
+
+    def _playhead_dirty_rect(self) -> QRect:
+        """Dirty rect вокруг ореола: 44 px полосы + 3 px запаса с каждой стороны."""
+        x = int(self.playhead_x - self.PH_GLOW_HALF_W) - 3
+        return QRect(x, 0, int(self.PH_GLOW_HALF_W * 2.0) + 6, int(self.height()))
 
     def set_zoom(self, factor: float) -> None:
         self._auto_zoom_enabled = False
@@ -178,15 +195,20 @@ class ScrollTrackWidget(QWidget):
         self.repaint()
 
     def set_position(self, target_beat: float, bpm: int, snap: bool = False) -> None:
+        prev_bpm = self.bpm
+        prev_beat = self.current_beat
         self.bpm = max(15, int(bpm or 120))
         self.current_beat = float(target_beat)
-        self.update()
+        if self.bpm != prev_bpm or abs(self.current_beat - prev_beat) > 1e-6:
+            self.update()
+        else:
+            self.update(self._playhead_dirty_rect())
 
     def show_paused(self, bpm: int, beat: float) -> None:
         self.set_position(beat, bpm, snap=True)
 
     def stop(self) -> None:
-        self.update()
+        self.update(self._playhead_dirty_rect())
 
     def set_loop_zone(self, start_beat: float, end_beat: float, active: bool = True) -> None:
         """Зона петли A–B на дорожке. Вызывается из main_window."""
@@ -354,10 +376,14 @@ class ScrollTrackWidget(QWidget):
         visible_items = self._items[i_start:i_end]
 
         any_active = any(item[0] <= elapsed < (item[0] + item[2]) and item[1] for item in visible_items)
+        glow_grad = self._ph_grad_act if any_active else self._ph_grad_idle
+        p.save()
+        p.translate(ph_x - self.PH_GLOW_HALF_W, 0.0)
         p.fillRect(
-            QRectF(ph_x - 22.0, rh + 1.0, 44.0, h - rh - 2.0),
-            self._c_ph_glow_act if any_active else self._c_ph_glow_idle,
+            QRectF(0.0, rh + 1.0, self.PH_GLOW_HALF_W * 2.0, h - rh - 3.0),
+            QBrush(glow_grad),
         )
+        p.restore()
 
         end_b = elapsed + (w - ph_x) / ppb + bar_len
         first_bar = int(math.floor(max(0.0, left_beat) / bar_len))
@@ -430,6 +456,9 @@ class ScrollTrackWidget(QWidget):
                 bw = 38.0 if (fr >= 10 and not is_drum_note) else 31.0
                 rect = QRectF(x - bw * 0.5, y - 19.0, bw, 38.0)
                 if active:
+                    p.setBrush(Qt.NoBrush)
+                    p.setPen(self._pen_act_halo)
+                    p.drawRect(rect.adjusted(-3.0, -3.0, 3.0, 3.0))
                     p.fillRect(rect, self._c_act_fill)
                     p.setPen(self._pen_act_border)
                     p.drawRect(rect)
@@ -473,4 +502,6 @@ class ScrollTrackWidget(QWidget):
             QRectF(ph_x - 1.5, 1.0, 3.0, h - 2.0),
             self._c_act_fill if any_active else self._qcolors[0],
         )
+        if any_active:
+            p.fillRect(QRectF(ph_x - 0.5, 1.0, 1.0, h - 2.0), self._c_act_core)
         p.end()
