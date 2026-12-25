@@ -1,5 +1,5 @@
 import time
-from PySide6.QtCore import Qt, QTimer, QPointF, QRectF, Signal
+from PySide6.QtCore import Qt, QPointF, QRect, QRectF, Signal
 from PySide6.QtGui import (
     QPainter, QColor, QPen, QBrush, QLinearGradient,
     QRadialGradient, QPolygonF, QFont
@@ -25,10 +25,13 @@ class FretboardWidget(QWidget):
     """Векторный гитарный гриф с аппаратным сглаживанием, градиентами и 60 FPS анимацией."""
 
     noteClicked = Signal(int, int)
+    animationRequested = Signal()
 
     STRINGS = 6
     VISIBLE_FRETS = 15
     RADIUS = 11.5
+    AFTERGLOW_MS = 170
+    AFTERGLOW_STEPS = 12
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -44,15 +47,17 @@ class FretboardWidget(QWidget):
         self.marker_scale = 1.0
 
         self._cur_pts = []
-        self._cur_pts = []
         self._prev_pts = []
         self._scale_box = []
-        self._prev_pts = []
         self._cur_tech = {}
         self._chord_name = ""
         self._next_chord = ""
         self._flash_pt = None
         self._flash_until = 0.0
+
+        # Afterglow (B5.2): только что отзвучавшие ноты гаснут AFTERGLOW_MS
+        self._afterglow = []
+        self._afterglow_t0 = 0.0
 
         self._anim_from_view = 0.0
         self._anim_to_view = 0.0
@@ -61,9 +66,13 @@ class FretboardWidget(QWidget):
         self._anim_t0 = 0.0
         self._anim_dur = 0.18
 
-        self._timer = QTimer(self)
-        self._timer.setInterval(16)
-        self._timer.timeout.connect(self._on_anim_tick)
+        # Счётчики времени кадра (B5.2): кадров / сумма мс / максимум мс
+        self._pm_n = 0
+        self._pm_sum = 0.0
+        self._pm_max = 0.0
+
+        # Своего таймера у виджета нет: кадры приходят от MainWindow._ui_timer (60 Гц)
+        self._build_caches()
 
     def reset_view(self):
         self._cur_pts = []
@@ -74,7 +83,111 @@ class FretboardWidget(QWidget):
         self._chord_name = ""
         self._next_chord = ""
         self._cur_tech = {}
+        self._afterglow = []
+        self._afterglow_t0 = 0.0
         self.update()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._rebuild_wood_cache()
+
+    def _build_caches(self):
+        """Кэш шрифтов, цветов и градиентов — создаётся один раз (B5.2)."""
+        self._font_fret = QFont("Segoe UI", 9, QFont.Bold)
+        self._font_open = QFont("Segoe UI", 8, QFont.Bold)
+        self._font_chord_lbl = QFont("Segoe UI", 8, QFont.Bold)
+        self._font_chord = QFont("Segoe UI", 12, QFont.Bold)
+        self._font_next = QFont("Segoe UI", 10, QFont.Bold)
+        self._font_small = QFont("Segoe UI", 7, QFont.Bold)
+
+        self._qcols = [QColor(c) for c in STRING_COLORS]
+        self._c_bg = QColor("#090d16")
+        self._c_bone = QColor("#ede5d8")
+        self._c_fret_txt = QColor("#94a3b8")
+        self._c_steel = QColor("#c8a96e")
+        self._c_nickel = QColor("#e2e8f0")
+        self._c_card_fill = QColor("#111827")
+        self._c_light = QColor("#cbd5e1")
+        self._c_muted = QColor("#64748b")
+        self._c_chord = QColor("#38bdf8")
+        self._c_amber = QColor("#fbbf24")
+        self._c_dead = QColor("#64748b")
+        self._c_nut = QColor("#faf6f0")
+        self._c_preview_fill = QColor(30, 41, 59, 210)
+
+        # Готовые перья paintEvent (ни одного QPen в кадре)
+        self._pen_card_border = QPen(QColor("#1f2937"), 1.0)
+        self._pen_fret_shadow = QPen(QColor(15, 8, 5, 190), 2.5)
+        self._pen_fret_metal = QPen(QColor("#cbd5e1"), 2.0)
+        self._pen_nut = QPen(QColor("#94a3b8"), 1.0)
+        self._pen_chord_box = QPen(QColor("#38bdf8"), 1.2)
+        self._pen_note_normal = QPen(QColor("#ffffff"), 1.8)
+        self._pen_note_bend = QPen(QColor("#f97316"), 1.8)
+        self._pen_flash = QPen(QColor("#ffffff"), 2.2)
+        self._pen_scale_root = QPen(QColor("#fbbf24"), 1.6)
+        self._scale_pens = []
+        self._preview_pens = []
+        self._scale_fills = []
+        for c in self._qcols:
+            self._scale_pens.append(QPen(QColor(c.red(), c.green(), c.blue(), 135), 1.1))
+            self._preview_pens.append(QPen(c, 1.2))
+            self._scale_fills.append(QColor(c.red(), c.green(), c.blue(), 42))
+
+        # LUT затухания: 12 ступеней альфы на каждую струну (ноль аллокаций в кадре)
+        self._afterglow_cols = []
+        self._string_glow_cols = []
+        for c in self._qcols:
+            ag = []
+            sg = []
+            for i in range(self.AFTERGLOW_STEPS):
+                k = 1.0 - i / float(self.AFTERGLOW_STEPS)
+                a1 = QColor(c)
+                a1.setAlpha(int(170 * k * k))
+                ag.append(a1)
+                a2 = QColor(c)
+                a2.setAlpha(int(96 * k * k))
+                sg.append(a2)
+            self._afterglow_cols.append(ag)
+            self._string_glow_cols.append(sg)
+
+        # Переиспользуемые перья: цвет и толщина меняются через setColor/setWidthF
+        self._glow_pen = QPen(QColor("#ffffff"), 3.0)
+        self._glow_pen.setCapStyle(Qt.RoundCap)
+        self._ag_pen = QPen(QColor("#ffffff"), 2.0)
+        self._ag_pen.setCapStyle(Qt.RoundCap)
+        self._shadow_pen = QPen(QColor(10, 5, 3, 180), 2.0)
+        self._string_pen = QPen(QColor("#e2e8f0"), 1.5)
+
+        # Кэшированные градиенты-ореолы: локальный радиус 1.0 → масштаб кистью в кадре
+        self._halo_brushes = []
+        for c in self._qcols:
+            c_in = QColor(c)
+            c_in.setAlpha(110)
+            c_out = QColor(c)
+            c_out.setAlpha(0)
+            hg = QRadialGradient(0.0, 0.0, 1.0)
+            hg.setColorAt(0.0, c_in)
+            hg.setColorAt(1.0, c_out)
+            self._halo_brushes.append(QBrush(hg))
+
+        pearl = QRadialGradient(-1.5, -1.5, 6.5)
+        pearl.setColorAt(0.0, QColor("#ffffff"))
+        pearl.setColorAt(0.75, QColor("#cbd5e1"))
+        pearl.setColorAt(1.0, QColor("#64748b"))
+        self._pearl_brush = QBrush(pearl)
+
+        self._rebuild_wood_cache()
+
+    def _rebuild_wood_cache(self):
+        """Градиент накладки: x0 = left_pad → taper = 5.0, координаты постоянны."""
+        yt = self.top_pad + 5.0
+        yb = max(yt + 12.0, float(self.height()) - self.bot_pad - 5.0)
+        g = QLinearGradient(0.0, yt, 0.0, yb)
+        g.setColorAt(0.0, QColor("#24140e"))
+        g.setColorAt(0.5, QColor("#362016"))
+        g.setColorAt(1.0, QColor("#21120c"))
+        self._wood_grad = g
+        self._wood_brush = QBrush(g)
 
     def set_scale_overlay(self, box_points):
         """Устанавливает фоновый блок гаммы/пентатоники: список (струна, лад, is_root)."""
@@ -141,39 +254,131 @@ class FretboardWidget(QWidget):
         if chosen_fret is not None and 0 <= chosen_fret <= 24:
             self._flash_pt = (best_st, chosen_fret)
             self._flash_until = time.perf_counter() + 0.22
-            if not self._timer.isActive():
-                self._timer.start()
+            self.animationRequested.emit()
             self.update()
             self.noteClicked.emit(best_st, chosen_fret)
 
-    def _on_anim_tick(self):
-        now = time.perf_counter()
-        anim_done = True
+    def has_active_animation(self) -> bool:
+        """Нужны ли виджету кадры 60 Гц (опрос без побочных эффектов)."""
+        return self._anim_t0 > 0.0 or self._flash_pt is not None or bool(self._afterglow)
+
+    def advance_frame(self, now: float) -> None:
+        """Один кадр от общего тикера 60 Гц (вызывает MainWindow._ui_timer)."""
+        full_repaint = False
         if self._anim_t0 > 0.0:
-            raw = min(1.0, (now - self._anim_t0) / self._anim_dur)
+            full_repaint = True
+            raw = min(1.0, max(0.0, (now - self._anim_t0) / self._anim_dur))
             ease = 1.0 - (1.0 - raw) ** 3
             self.view_pos = self._anim_from_view + (self._anim_to_view - self._anim_from_view) * ease
             self.marker_scale = self._anim_from_scale + (self._anim_to_scale - self._anim_from_scale) * ease
-            if raw < 1.0:
-                anim_done = False
-            else:
+            if raw >= 1.0:
                 self.view_pos = self._anim_to_view
                 self.marker_scale = self._anim_to_scale
                 self._anim_t0 = 0.0
 
-        if self._flash_pt is not None:
-            if now >= self._flash_until:
-                self._flash_pt = None
-            else:
-                anim_done = False
+        if self._flash_pt is not None and now >= self._flash_until:
+            self._flash_pt = None
 
-        if anim_done:
-            self._timer.stop()
-        self.update()
+        if self._afterglow and (now - self._afterglow_t0) >= (self.AFTERGLOW_MS / 1000.0):
+            self._afterglow = []
+            self._afterglow_t0 = 0.0
+
+        if full_repaint:
+            self.update()
+        else:
+            self.update(self._fade_dirty_rect())
+
+    def force_repaint(self) -> None:
+        """Принудительный repaint после возврата окна из свёрнутого/скрытого состояния."""
+        self.repaint()
+
+    def take_paint_stats(self):
+        """Отдаёт (кадров, сумма мс, максимум мс) времени paintEvent и обнуляет счётчики."""
+        stats = (self._pm_n, self._pm_sum, self._pm_max)
+        self._pm_n = 0
+        self._pm_sum = 0.0
+        self._pm_max = 0.0
+        return stats
+
+    def _afterglow_progress(self, now: float) -> float:
+        if not self._afterglow:
+            return 1.0
+        return max(0.0, min(1.0, (now - self._afterglow_t0) / (self.AFTERGLOW_MS / 1000.0)))
+
+    def _string_glow_steps(self, now: float):
+        """Ступень свечения струны: -1 — нет, 0 — активная, >0 — затухание afterglow."""
+        steps = [-1] * self.STRINGS
+        for st, _fr in self._cur_pts:
+            if 1 <= st <= self.STRINGS:
+                steps[st - 1] = 0
+        if self._afterglow:
+            prog = self._afterglow_progress(now)
+            if prog < 1.0:
+                idx = min(self.AFTERGLOW_STEPS - 1, int(prog * self.AFTERGLOW_STEPS))
+                for st, _fr in self._afterglow:
+                    if 1 <= st <= self.STRINGS and steps[st - 1] < 0:
+                        steps[st - 1] = idx
+        return steps
+
+    def _fade_dirty_rect(self):
+        """Dirty rect вокруг затухающих маркеров и полосы подсвеченных струн."""
+        w = float(self.width())
+        h = float(self.height())
+        left = w
+        right = 0.0
+        top = h
+        bottom = 0.0
+
+        pts = list(self._afterglow)
+        if self._flash_pt is not None:
+            pts.append(self._flash_pt)
+        for st, fr in pts:
+            if not (1 <= st <= 6):
+                continue
+            if fr > 0:
+                if fr - 1 < self.view_pos or fr > self.view_pos + self.VISIBLE_FRETS:
+                    continue
+                mx = self._fret_x(fr - 0.5)
+            else:
+                if self.view_pos > 0.5:
+                    continue
+                mx = self._fret_x(0) + 8.0
+            my = self._string_y(st, mx)
+            r = self.RADIUS * 2.6
+            left = min(left, mx - r)
+            right = max(right, mx + r)
+            top = min(top, my - r)
+            bottom = max(bottom, my + r)
+
+        if self._afterglow or self._cur_pts:
+            yt, yb = self._neck_bounds(self.left_pad)
+            left = min(left, 0.0)
+            right = max(right, w)
+            top = min(top, yt - 12.0)
+            bottom = max(bottom, yb + 12.0)
+
+        if right <= left or bottom <= top:
+            return QRect(0, 0, int(w), int(h))
+
+        pad = 4.0
+        x0 = max(0, int(left - pad))
+        y0 = max(0, int(top - pad))
+        x1 = min(int(w), int(right + pad) + 1)
+        y1 = min(int(h), int(bottom + pad) + 1)
+        return QRect(x0, y0, max(1, x1 - x0), max(1, y1 - y0))
 
     def render(self, positions, preview=None, beat_ms=None, techs=None, chord="", next_chord=""):
         cur = positions or []
         prev = preview or []
+        now = time.perf_counter()
+
+        # Afterglow (B5.2): ноты, которые только что звучали и сменились, гаснут 170 мс
+        new_set = set(cur)
+        faded = [(st, fr) for st, fr in self._cur_pts if (st, fr) not in new_set and 1 <= st <= 6]
+        if faded:
+            self._afterglow = faded[: self.STRINGS]
+            self._afterglow_t0 = now
+
         self._cur_tech = techs or {}
         self._chord_name = chord or ""
         self._next_chord = next_chord or ""
@@ -198,18 +403,20 @@ class FretboardWidget(QWidget):
         self._anim_from_scale = 0.55 if view_moved else 0.72
         self._anim_to_scale = 1.0
         self._anim_dur = 0.24 if view_moved else 0.13
-        self._anim_t0 = time.perf_counter()
-        if not self._timer.isActive():
-            self._timer.start()
+        self._anim_t0 = now
+        self.animationRequested.emit()
         self.update()
+
     def paintEvent(self, event):
+        t_paint0 = time.perf_counter()
+        now = t_paint0
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
         p.setRenderHint(QPainter.TextAntialiasing, True)
 
         w = float(self.width())
         h = float(self.height())
-        p.fillRect(self.rect(), QColor("#090d16"))
+        p.fillRect(self.rect(), self._c_bg)
 
         a = self.view_pos
         a_int = int(round(a))
@@ -220,8 +427,8 @@ class FretboardWidget(QWidget):
         yt1, yb1 = self._neck_bounds(x1)
 
         # Подложка-карточка грифа
-        p.setPen(QPen(QColor("#1f2937"), 1.0))
-        p.setBrush(QColor("#111827"))
+        p.setPen(self._pen_card_border)
+        p.setBrush(self._c_card_fill)
         p.drawRoundedRect(QRectF(2, self.top_pad - 5, w - 4, h - self.top_pad - self.bot_pad + 11), 10, 10)
 
         # Окантовка цвета слоновой кости
@@ -230,23 +437,19 @@ class FretboardWidget(QWidget):
             QPointF(x1, yb1 + 3), QPointF(x0, yb0 + 3)
         ])
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#ede5d8"))
+        p.setBrush(self._c_bone)
         p.drawPolygon(bind_poly)
 
-        # Палисандровая накладка с вертикальным градиентом объёма
-        wood_grad = QLinearGradient(0, yt0, 0, yb0)
-        wood_grad.setColorAt(0.0, QColor("#24140e"))
-        wood_grad.setColorAt(0.5, QColor("#362016"))
-        wood_grad.setColorAt(1.0, QColor("#21120c"))
+        # Палисандровая накладка: кэшированный градиент (собран в __init__/resizeEvent)
         neck_poly = QPolygonF([
             QPointF(x0, yt0), QPointF(x1, yt1),
             QPointF(x1, yb1), QPointF(x0, yb0)
         ])
-        p.setBrush(QBrush(wood_grad))
+        p.setBrush(self._wood_brush)
         p.drawPolygon(neck_poly)
 
         # Перламутровые точки ладов и подписи номеров снизу
-        p.setFont(QFont("Segoe UI", 9, QFont.Bold))
+        p.setFont(self._font_fret)
         for f in LABEL_FRETS:
             if a < f <= a + self.VISIBLE_FRETS:
                 fx = self._fret_x(f - 0.5)
@@ -254,15 +457,14 @@ class FretboardWidget(QWidget):
                 ym = (yt + yb) * 0.5
                 dots = [ym - (yb - yt) * 0.24, ym + (yb - yt) * 0.24] if f in (12, 24) else [ym]
                 for yd in dots:
-                    pearl_g = QRadialGradient(fx - 1.5, yd - 1.5, 6.5)
-                    pearl_g.setColorAt(0.0, QColor("#ffffff"))
-                    pearl_g.setColorAt(0.75, QColor("#cbd5e1"))
-                    pearl_g.setColorAt(1.0, QColor("#64748b"))
+                    p.save()
+                    p.translate(fx, yd)
                     p.setPen(Qt.NoPen)
-                    p.setBrush(QBrush(pearl_g))
-                    p.drawEllipse(QPointF(fx, yd), 5.2, 5.2)
+                    p.setBrush(self._pearl_brush)
+                    p.drawEllipse(QPointF(0.0, 0.0), 5.2, 5.2)
+                    p.restore()
 
-                p.setPen(QColor("#94a3b8"))
+                p.setPen(self._c_fret_txt)
                 p.drawText(QRectF(fx - 16, h - 21, 32, 18), Qt.AlignCenter, str(f))
 
         # Металлические порожки с тенью
@@ -271,53 +473,67 @@ class FretboardWidget(QWidget):
             if fx < x0 or fx > x1:
                 continue
             yt, yb = self._neck_bounds(fx)
-            p.setPen(QPen(QColor(15, 8, 5, 190), 2.5))
+            p.setPen(self._pen_fret_shadow)
             p.drawLine(QPointF(fx + 1.5, yt), QPointF(fx + 1.5, yb))
-            p.setPen(QPen(QColor("#cbd5e1"), 2.0))
+            p.setPen(self._pen_fret_metal)
             p.drawLine(QPointF(fx, yt), QPointF(fx, yb))
 
         # Костяной верхний порожек
         if a < 0.5:
             nx = self._fret_x(0)
             yt, yb = self._neck_bounds(nx)
-            p.setPen(QPen(QColor("#94a3b8"), 1.0))
-            p.setBrush(QColor("#faf6f0"))
+            p.setPen(self._pen_nut)
+            p.setBrush(self._c_nut)
             p.drawRoundedRect(QRectF(nx - 4.5, yt - 2, 6.5, yb - yt + 4), 2, 2)
 
         # Струны и цветные метки открытых струн слева
-        p.setFont(QFont("Segoe UI", 8, QFont.Bold))
+        p.setFont(self._font_open)
+        glow_steps = self._string_glow_steps(now)
         for s in range(1, self.STRINGS + 1):
             y0_s = self._string_y(s, x0)
             y1_s = self._string_y(s, x1)
             lw = 1.1 + (s - 1) * 0.35
-            scol = QColor("#c8a96e" if s >= 4 else "#e2e8f0")
+            scol = self._c_steel if s >= 4 else self._c_nickel
 
-            p.setPen(QPen(QColor(10, 5, 3, 180), lw + 0.8))
+            # Подсветка активной струны (B5.2): мягкое свечение под нитью, без градиентов
+            step = glow_steps[s - 1]
+            if step >= 0:
+                glow_col = self._string_glow_cols[s - 1][step]
+                for extra in (6.0, 3.0):
+                    self._glow_pen.setColor(glow_col)
+                    self._glow_pen.setWidthF(lw + extra)
+                    p.setPen(self._glow_pen)
+                    p.drawLine(QPointF(x0, y0_s), QPointF(x1, y1_s))
+
+            self._shadow_pen.setWidthF(lw + 0.8)
+            p.setPen(self._shadow_pen)
             p.drawLine(QPointF(x0, y0_s + 2.0), QPointF(x1, y1_s + 2.0))
-            p.setPen(QPen(scol, lw))
+            self._string_pen.setColor(scol)
+            self._string_pen.setWidthF(lw)
+            p.setPen(self._string_pen)
             p.drawLine(QPointF(x0, y0_s), QPointF(x1, y1_s))
 
-            p.setPen(QColor(STRING_COLORS[s - 1]))
+            p.setPen(self._qcols[s - 1])
             p.drawText(QRectF(6, y0_s - 9, 36, 18), Qt.AlignVCenter | Qt.AlignLeft, OPEN_LABELS[s - 1])
 
         # Верхняя информационная строка: Аккорд + Ноты
         cur_txt = self._chord_name if self._chord_name else "—"
-        p.setPen(QPen(QColor("#38bdf8"), 1.2))
-        p.setBrush(QColor("#111827"))
+        p.setPen(self._pen_chord_box)
+        p.setBrush(self._c_card_fill)
         box_w = max(136.0, len(cur_txt) * 13.0 + 76.0)
         p.drawRoundedRect(QRectF(48, 4, box_w, 26), 7, 7)
 
-        p.setFont(QFont("Segoe UI", 8, QFont.Bold))
-        p.setPen(QColor("#64748b"))
+        p.setFont(self._font_chord_lbl)
+        p.setPen(self._c_muted)
         p.drawText(QRectF(56, 4, 54, 26), Qt.AlignVCenter | Qt.AlignLeft, "АККОРД")
 
-        p.setFont(QFont("Segoe UI", 12, QFont.Bold))
-        p.setPen(QColor("#38bdf8"))
+        p.setFont(self._font_chord)
+        p.setPen(self._c_chord)
         p.drawText(QRectF(112, 4, box_w - 68, 26), Qt.AlignVCenter | Qt.AlignLeft, cur_txt)
 
         if self._next_chord and self._next_chord != self._chord_name:
-            p.setFont(QFont("Segoe UI", 10, QFont.Bold))
-            p.setPen(QColor("#94a3b8"))
+            p.setFont(self._font_next)
+            p.setPen(self._c_fret_txt)
             p.drawText(QRectF(48 + box_w + 12, 4, 200, 26), Qt.AlignVCenter | Qt.AlignLeft, f"далее → {self._next_chord}")
 
         if self._cur_pts:
@@ -326,8 +542,8 @@ class FretboardWidget(QWidget):
                 nm = self._note_label(st, fr)
                 if nm not in names:
                     names.append(nm)
-            p.setFont(QFont("Segoe UI", 9, QFont.Bold))
-            p.setPen(QColor("#cbd5e1"))
+            p.setFont(self._font_fret)
+            p.setPen(self._c_light)
             p.drawText(
                 QRectF(w - 320, 4, 296, 26),
                 Qt.AlignVCenter | Qt.AlignRight,
@@ -349,14 +565,11 @@ class FretboardWidget(QWidget):
                 mx = self._fret_x(0) + 8.0
             my = self._string_y(st, mx)
             r_box = 8.5
-            sc = QColor(STRING_COLORS[st - 1])
-            fill_box = QColor(sc.red(), sc.green(), sc.blue(), 42)
-            pen_box = QPen(QColor("#fbbf24") if is_root else QColor(sc.red(), sc.green(), sc.blue(), 135), 1.6 if is_root else 1.1)
-            p.setPen(pen_box)
-            p.setBrush(fill_box)
+            p.setPen(self._pen_scale_root if is_root else self._scale_pens[st - 1])
+            p.setBrush(self._scale_fills[st - 1])
             p.drawEllipse(QPointF(mx, my), r_box, r_box)
-            p.setFont(QFont("Segoe UI", 7, QFont.Bold))
-            p.setPen(QColor("#fbbf24") if is_root else QColor("#94a3b8"))
+            p.setFont(self._font_small)
+            p.setPen(self._c_amber if is_root else self._c_fret_txt)
             p.drawText(QRectF(mx - r_box, my - r_box, r_box * 2, r_box * 2), Qt.AlignCenter, str(fr))
 
         # Следующие позиции (Preview)
@@ -373,11 +586,11 @@ class FretboardWidget(QWidget):
                 mx = self._fret_x(0) + 8.0
             my = self._string_y(st, mx)
             r = 7.5 * self.marker_scale
-            p.setPen(QPen(QColor(STRING_COLORS[st - 1]), 1.2))
-            p.setBrush(QColor(30, 41, 59, 210))
+            p.setPen(self._preview_pens[st - 1])
+            p.setBrush(self._c_preview_fill)
             p.drawEllipse(QPointF(mx, my), r, r)
-            p.setFont(QFont("Segoe UI", 7, QFont.Bold))
-            p.setPen(QColor("#94a3b8"))
+            p.setFont(self._font_small)
+            p.setPen(self._c_fret_txt)
             p.drawText(QRectF(mx - r, my - r, r * 2, r * 2), Qt.AlignCenter, str(fr))
 
         # Активные ноты с радиальным свечением и подсказкой пальца
@@ -400,46 +613,71 @@ class FretboardWidget(QWidget):
             str_gap = abs(self._string_y(2, mx) - self._string_y(1, mx))
             adaptive_r = min(self.RADIUS, max(8.0, str_gap * 0.45))
             r = (adaptive_r if fr > 0 else min(8.5, adaptive_r)) * self.marker_scale
-            base_col = QColor(STRING_COLORS[st - 1])
+            base_col = self._qcols[st - 1]
             tech = self._cur_tech.get(f"{st}:{fr}", "")
 
-            # Мягкий радиальный ореол
-            halo = QRadialGradient(mx, my, r * 1.85)
-            c_in = QColor(base_col)
-            c_in.setAlpha(110)
-            c_out = QColor(base_col)
-            c_out.setAlpha(0)
-            halo.setColorAt(0.0, c_in)
-            halo.setColorAt(1.0, c_out)
+            # Мягкий радиальный ореол: кэшированный градиент (локальный радиус 1.0)
+            p.save()
+            p.translate(mx, my)
+            p.scale(r * 1.85, r * 1.85)
             p.setPen(Qt.NoPen)
-            p.setBrush(QBrush(halo))
-            p.drawEllipse(QPointF(mx, my), r * 1.85, r * 1.85)
+            p.setBrush(self._halo_brushes[st - 1])
+            p.drawEllipse(QPointF(0.0, 0.0), 1.0, 1.0)
+            p.restore()
 
             # Основная кнопка ноты
-            fill_c = QColor("#64748b") if tech == "dead" else base_col
-            out_c = QColor("#f97316") if tech == "bend" else QColor("#ffffff")
-            p.setPen(QPen(out_c, 1.8))
-            p.setBrush(fill_c)
+            p.setPen(self._pen_note_bend if tech == "bend" else self._pen_note_normal)
+            p.setBrush(self._c_dead if tech == "dead" else base_col)
             p.drawEllipse(QPointF(mx, my), r, r)
 
             label = "×" if tech == "dead" else str(fr)
-            p.setFont(QFont("Segoe UI", 9, QFont.Bold))
-            p.setPen(QColor("#090d16"))
+            p.setFont(self._font_fret)
+            p.setPen(self._c_bg)
             p.drawText(QRectF(mx - r, my - r, r * 2, r * 2), Qt.AlignCenter, label)
 
             # Маленький бейдж рекомендуемого пальца (1-4)
             finger = self._suggest_finger(fr, min_fr)
             if finger and tech != "dead":
-                p.setFont(QFont("Segoe UI", 7, QFont.Bold))
-                p.setPen(QColor("#cbd5e1"))
+                p.setFont(self._font_small)
+                p.setPen(self._c_light)
                 p.drawText(QRectF(mx + r - 2, my - r - 6, 12, 12), Qt.AlignCenter, finger)
+
+        # Afterglow (B5.2): затухающие кольца только что отзвучавших нот
+        if self._afterglow:
+            ag_prog = self._afterglow_progress(now)
+            if ag_prog < 1.0:
+                ag_step = min(self.AFTERGLOW_STEPS - 1, int(ag_prog * self.AFTERGLOW_STEPS))
+                p.setBrush(Qt.NoBrush)
+                for st, fr in self._afterglow:
+                    if not (1 <= st <= 6):
+                        continue
+                    if fr > 0:
+                        if fr - 1 < self.view_pos or fr > self.view_pos + self.VISIBLE_FRETS:
+                            continue
+                        mx = self._fret_x(fr - 0.5)
+                    else:
+                        if self.view_pos > 0.5:
+                            continue
+                        mx = self._fret_x(0) + 8.0
+                    my = self._string_y(st, mx)
+                    r_ag = self.RADIUS * (1.0 + 0.35 * ag_prog)
+                    self._ag_pen.setColor(self._afterglow_cols[st - 1][ag_step])
+                    p.setPen(self._ag_pen)
+                    p.drawEllipse(QPointF(mx, my), r_ag, r_ag)
 
         # Вспышка при клике мышью
         if self._flash_pt:
             st, fr = self._flash_pt
             fx = self._fret_x(fr - 0.5) if fr > 0 else self._fret_x(0) + 8.0
             fy = self._string_y(st, fx)
-            p.setPen(QPen(QColor("#ffffff"), 2.2))
+            p.setPen(self._pen_flash)
             p.setBrush(Qt.NoBrush)
             p.drawEllipse(QPointF(fx, fy), 14.0, 14.0)
-            p.end()
+        p.end()
+
+        # Замер времени кадра (B5.2): бюджет ≤ 16.6 мс
+        ms = (time.perf_counter() - t_paint0) * 1000.0
+        self._pm_n += 1
+        self._pm_sum += ms
+        if ms > self._pm_max:
+            self._pm_max = ms

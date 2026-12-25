@@ -28,6 +28,7 @@ from core.audio_out import AudioOut
 from core.builtin_demos import DEMO_CATALOG, create_builtin_demo_handle
 from core.gp_importer import LazySongHandle, open_gp_file
 from core.models import Exercise, LoopRegion
+from core.perf_meter import PerfMeter
 from core.synth_engine import SynthEngine
 from core.tab_edits import TabEdit, TabEditStore, compute_file_sha256
 from core.transport import Transport
@@ -400,6 +401,7 @@ class MainWindow(QMainWindow):
 
         self._step_mode_active: bool = False
         self._pending_play: bool = False
+        self._play_ui_active: bool = False
         self._step_loops_at_start: int = 0
         self._step_start_measure: int = 0
         self._pitch_hint_shown: bool = False
@@ -411,10 +413,14 @@ class MainWindow(QMainWindow):
         self._scrub_timer.setInterval(16)
         self._scrub_timer.timeout.connect(self._on_scrub_tick)
 
+        # Единственный мастер-тикер 60 Гц (B5.2): кадры анимаций + транспортный UI
         self._ui_timer = QTimer(self)
         self._ui_timer.setTimerType(Qt.PreciseTimer)
         self._ui_timer.setInterval(16)
         self._ui_timer.timeout.connect(self._on_ui_tick)
+
+        # Замер FPS/CPU (B5.2): окна по 5 сек → storage/perf_log.jsonl
+        self.perf = PerfMeter(os.path.join(self.storage.storage_dir, "perf_log.jsonl"))
 
         self._bg_status_text: str = ""
 
@@ -714,6 +720,7 @@ class MainWindow(QMainWindow):
         # ===== Гриф =====
         self.fretboard = FretboardWidget()
         self.fretboard.noteClicked.connect(self._on_fret_preview_click)
+        self.fretboard.animationRequested.connect(self._ensure_anim_ticker)
         main_lay.addWidget(self.fretboard)
 
         # ===== Микшер (скрыт) =====
@@ -2395,19 +2402,21 @@ class MainWindow(QMainWindow):
             if self.scrolltrack_b.isVisible():
                 self.scrolltrack_b.set_position(cur_b, self.target_bpm, snap=True)
             self.transport.play()
+            self._play_ui_active = True
             self._set_play_button_visual(True)
-            self._ui_timer.start()
+            self.perf.begin(time.perf_counter())
+            self._sync_ui_timer()
 
     def _stop_playback(self) -> None:
-        self._ui_timer.stop()
         self._pending_play = False
+        self._play_ui_active = False
         was_step = self._step_mode_active
         self._step_mode_active = False
 
         self.scrolltrack.stop()
         if self.scrolltrack_b.isVisible():
             self.scrolltrack_b.stop()
-        if self.transport is not None:
+        if self.transport is not None and self.transport.is_playing:
             self.transport.stop()
 
         if was_step and self.loop_active:
@@ -2418,10 +2427,70 @@ class MainWindow(QMainWindow):
 
         self._set_play_button_visual(False)
         self._update_guitar_hud_idle()
+        self.perf.idle()
+        self._sync_ui_timer()
+
+    # --- Единый тикер 60 Гц и кадры анимаций (B5.2) ---
+
+    def _can_tick_ui(self) -> bool:
+        """Окно видимо и не свёрнуто — только тогда крутим 60 Гц."""
+        return self.isVisible() and not self.isMinimized()
+
+    def _sync_ui_timer(self) -> None:
+        """Единственное место старта/останова мастер-тикера: пауза, нет анимаций, окно скрыто."""
+        if not hasattr(self, "fretboard"):
+            return
+        playing = self.transport is not None and self.transport.is_playing
+        need = playing or self.fretboard.has_active_animation()
+        if need and self._can_tick_ui():
+            if not self._ui_timer.isActive():
+                self._ui_timer.start()
+        elif self._ui_timer.isActive():
+            self._ui_timer.stop()
+
+    def _ensure_anim_ticker(self) -> None:
+        """Вызывается по сигналу animationRequested из виджетов."""
+        self._sync_ui_timer()
+
+    def _advance_frame_and_perf(self, now: float) -> None:
+        """Кадр анимации виджета + статистика времени paintEvent в замер."""
+        self.fretboard.advance_frame(now)
+        self.perf.tick(now, self.fretboard.take_paint_stats())
+
+    def _on_window_restored(self) -> None:
+        """Принудительный repaint после возврата окна из свёрнутого/скрытого состояния."""
+        if not hasattr(self, "fretboard"):
+            return
+        self.fretboard.force_repaint()
+        self.scrolltrack.repaint()
+        if self.scrolltrack_b.isVisible():
+            self.scrolltrack_b.repaint()
+        self._sync_ui_timer()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.WindowStateChange:
+            if self.isMinimized() or not self.isVisible():
+                self._sync_ui_timer()
+            else:
+                self._on_window_restored()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._on_window_restored()
+
+    def hideEvent(self, event) -> None:
+        super().hideEvent(event)
+        self._sync_ui_timer()
 
     def _on_ui_tick(self) -> None:
+        now = time.perf_counter()
         if self.transport is None or not self.transport.is_playing:
-            self._stop_playback()
+            # Холостой тик (идут только анимации): _stop_playback только если UI ещё в режиме Play
+            if self._play_ui_active:
+                self._stop_playback()
+            self.fretboard.advance_frame(now)
+            self._sync_ui_timer()
             return
         cur_m = self.segments[self.current_seg_idx].get("measure_idx", 0) if self.segments else 0
         local_orig_bpm = self._get_measure_bpm(cur_m)
@@ -2453,6 +2522,7 @@ class MainWindow(QMainWindow):
             pre_txt = f"Count-in: {beats_left}…" if self.lang == "en" else f"Отсчёт: {beats_left}…"
             if self.pos_lbl.text() != pre_txt:
                 self.pos_lbl.setText(pre_txt)
+            self._advance_frame_and_perf(now)
             return
 
         pos = self.transport.visual_sample_pos
@@ -2478,6 +2548,7 @@ class MainWindow(QMainWindow):
                     self.pos_lbl.setText(f"Готово. Следующий: такт {next_m + 1}")
                 else:
                     self.pos_lbl.setText(f"Done. Next: bar {next_m + 1}")
+                self._advance_frame_and_perf(now)
                 return
 
         if changed and 0 <= idx < len(self.segments):
@@ -2504,6 +2575,8 @@ class MainWindow(QMainWindow):
             )
             if self.pos_lbl.text() != pos_txt:
                 self.pos_lbl.setText(pos_txt)
+
+        self._advance_frame_and_perf(now)
 
     def _on_clean_pass(self) -> None:
         if self.transport is None:
@@ -2546,6 +2619,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         self._stop_scrub()
         self._stop_playback()
+        self.perf.flush()
         if self.transport is not None:
             self.storage.save_practice_session(self.transport.session)
         super().closeEvent(event)
