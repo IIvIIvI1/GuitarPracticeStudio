@@ -339,6 +339,16 @@ QStatusBar::item {
 """
 
 
+def reset_loop_bounds(measure_count: int) -> tuple[int, int]:
+    """B5.2.1: безопасный диапазон петли A-B для новой песни.
+
+    Индексы тактов считаются с нуля: для песни из N тактов это весь диапазон
+    0 .. N-1 (в интерфейсе показывается как «Такты 1-N»).
+    """
+    total = max(1, int(measure_count or 0))
+    return 0, total - 1
+
+
 class MainWindow(QMainWindow):
     def __init__(self, storage: AppStorage) -> None:
         super().__init__()
@@ -1403,6 +1413,9 @@ class MainWindow(QMainWindow):
             self.mixer_panel.set_tracks(song.tracks)
             self.active_track_idx = keep_exercise.track_index if keep_exercise else 0
             self.current_seg_idx = 0
+            # B5.2.1: новая песня — старая петля A-B больше не актуальна
+            # (lead_in_bars сохраняется, Transport и виджеты синхронизируются ниже)
+            self._reset_loop_for_new_song(song)
             self._bind_song_to_ui()
 
             if keep_exercise is not None and self.beat_offsets:
@@ -1731,10 +1744,26 @@ class MainWindow(QMainWindow):
         self.mixer_panel.set_tracks(song.tracks)
         self.active_track_idx = 0
         self.current_seg_idx = 0
+        # B5.2.1: новая демо-песня — старая петля A-B больше не актуальна
+        self._reset_loop_for_new_song(song)
         self._bind_song_to_ui()
         self._bg_status_text = self._safe_tr("ready_hint", "Готово", "Ready")
         self.transport.prepare_tracks_async(on_ready=lambda _err: None)
         QTimer.singleShot(250, self._poll_bg_status)
+
+    def _reset_loop_for_new_song(self, song) -> None:
+        """B5.2.1: новая песня — старая петля A-B больше не актуальна.
+
+        Выключает петлю и ставит границы в безопасный диапазон новой песни.
+        Пользовательскую настройку lead_in_bars НЕ трогаем — она сохраняется
+        между песнями. Синхронизацию с Transport и виджетами петли выполняют
+        _apply_transport_settings() и _sync_minimap_loop_visuals(), которые
+        вызываются ниже из _bind_song_to_ui().
+        """
+        tracks = getattr(song, "tracks", None)
+        total_measures = len(tracks[0].measures) if tracks else 0
+        self.loop_active = False
+        self.loop_m_start, self.loop_m_end = reset_loop_bounds(total_measures)
 
     # --- Привязка песни к UI ---
 
