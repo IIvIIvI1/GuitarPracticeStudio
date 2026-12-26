@@ -21,10 +21,12 @@ from core.count_in import (
     plan_count_in,
 )
 from core.gp_importer import LazySongHandle
+from core.loop_stretch_cache import LoopStretchCache
 from core.models import LoopRegion, PracticeSession, Song
 from core.mp3_loader import Mp3LoadResult, Mp3Loader
 from core.mp3_mixer import Mp3Mixer
 from core.mp3_resampler import resample_mp3_by_sync_map
+from core.pitch_shift import clamp_semitones, effective_pitch_for_role, pitch_shift
 from core.sync_map import SyncMap, compute_timeline_sha256
 from core.synth_engine import SynthEngine, render_metronome_click, render_stick_click
 from core.time_stretch import (
@@ -171,6 +173,15 @@ class Transport:
         self._pending_rebuild_args: tuple | None = None
         self._last_stretch_engine: str = "none"
         self._last_stretch_error: str = ""
+
+        # --- C3: транспонирование ±6 полутонов (только аудио-буферы) и кэш петель ---
+        self._loop_cache = LoopStretchCache()
+        self._pitch_semitones: int = 0
+        # C3: MP3 в петле играет отдельный loop-буфер (замедленный/транспонированный);
+        # _mp3_loop_state — готовый аффинный снимок (buf, slope, intercept) для AudioOut.
+        self._mp3_loop_buf: np.ndarray | None = None
+        self._mp3_loop_active: bool = False
+        self._mp3_loop_state: tuple | None = None
 
         self.session = PracticeSession(
             started_at=datetime.now(timezone.utc).astimezone(),
@@ -364,6 +375,13 @@ class Transport:
         if not callable(setter):
             return
         try:
+            # C3: в петле играет отдельный loop-буфер MP3 (замедленный/транспонированный),
+            # для него уже посчитан аффинный снимок «позиция табулатуры -> индекс петли».
+            if self._mp3_loop_active and self._mp3_loop_state is not None:
+                loop_buf, loop_slope, loop_intercept = self._mp3_loop_state
+                if loop_buf is not None and int(getattr(loop_buf, "shape", (0,))[0]) > 0:
+                    setter((loop_buf, float(loop_slope), int(loop_intercept)))
+                    return
             buf = self._mp3_buf
             if buf is None or int(getattr(buf, "shape", (0,))[0]) <= 0:
                 setter(None)
@@ -402,6 +420,13 @@ class Transport:
                         store.set_binding(src_sha, tl_sha, binding)
         self._publish_mp3_state()
         self._rebuild_mp3_sync_async()
+        # C3: карта изменилась — loop-буфер MP3 устарел, пересобираем петлю в фоне
+        self._clear_loop_mp3_state()
+        self._publish_mp3_state()
+        if self._tracks_ready and self.loop is not None and (
+            int(self._pitch_semitones) != 0 or abs(self.current_speed_factor - 1.0) > 1e-3
+        ):
+            self._rebuild_playback_buffer_async(keep_pos=True, with_preroll=False)
         return True
 
     def _rebuild_mp3_sync_async(self) -> None:
@@ -464,6 +489,200 @@ class Transport:
 
         threading.Thread(target=_worker, daemon=True, name="Mp3SyncRebuild").start()
 
+    # --- C3: транспонирование ±6 полутонов и кэш петель ---
+
+    @property
+    def pitch_semitones(self) -> int:
+        """C3: текущее транспонирование (-6..+6 полутонов); Song и табы не меняются."""
+        return int(self._pitch_semitones)
+
+    @property
+    def loop_cache(self) -> LoopStretchCache:
+        """C3: LRU-кэш растянутых/транспонированных петель (диагностика и тесты)."""
+        return self._loop_cache
+
+    @property
+    def mp3_loop_active(self) -> bool:
+        """C3: True, если MP3 играет отдельный loop-буфер (петля со speed/pitch)."""
+        return bool(self._mp3_loop_active)
+
+    def set_pitch(self, semitones: int) -> None:
+        """C3: смена строя ±6 полутонов без изменения Song/табов.
+
+        Инвалидирует весь кэш петель (полутона входят в ключ LoopKey) и запускает
+        фоновую пересборку буфера воспроизведения: петля -> WSOLA (тон и длина),
+        полная композиция -> только ресемпл без WSOLA.
+        """
+        val = clamp_semitones(semitones)
+        if val == self._pitch_semitones:
+            return
+        self._pitch_semitones = val
+        self._loop_cache.invalidate()
+        self._rebuild_playback_buffer_async(keep_pos=True, with_preroll=False)
+
+    def _pitch_ratio(self) -> float:
+        p = int(self._pitch_semitones)
+        return 2.0 ** (p / 12.0) if p != 0 else 1.0
+
+    def _clear_loop_mp3_state(self) -> None:
+        self._mp3_loop_buf = None
+        self._mp3_loop_active = False
+        self._mp3_loop_state = None
+
+    def _publish_loop_mp3_state(self, mp3_loop, start_s: int, end_s: int) -> None:
+        """C3: публикация loop-буфера MP3 с аффинным снимком.
+
+        AudioOut считает orig_at = start_s + s0 * (end_s - start_s) / len(буфер),
+        поэтому mp3_pos = intercept + orig_at * slope = s0 * L / S: на начале круга
+        петли mp3_pos = 0, на конце — L (зацикливание совпадает с петлёй).
+        """
+        if mp3_loop is None or int(getattr(mp3_loop, "shape", (0,))[0]) <= 0:
+            self._clear_loop_mp3_state()
+            self._publish_mp3_state()
+            return
+        span = max(1, int(end_s) - int(start_s))
+        length = int(mp3_loop.shape[0])
+        slope = float(length) / float(span)
+        intercept = int(round(-float(start_s) * slope))
+        self._mp3_loop_buf = mp3_loop
+        self._mp3_loop_active = True
+        self._mp3_loop_state = (mp3_loop, float(slope), int(intercept))
+        self._publish_mp3_state()
+
+    def _mp3_loop_range(self, start_s: int, end_s: int, sr: int) -> tuple[int, int]:
+        """C3: границы сегмента MP3, соответствующего петле [start_s, end_s)."""
+        if self._mp3_aligned:
+            # Выровненный по SyncMap буфер уже живёт в домене табулатуры
+            return int(start_s), int(end_s)
+        off = int(self._offsets.mp3_offset_samples(sr))
+        m0 = int(self._sync_map.tab_to_mp3(max(0, int(start_s) + off)))
+        m1 = int(self._sync_map.tab_to_mp3(max(0, int(end_s) + off)))
+        return m0, m1
+
+    def _metro_for_loop(
+        self, song: Song, start_s: int, end_s: int, spd: float, target_len: int
+    ) -> np.ndarray:
+        """C3: метроном петли, растянутый до длины буфера петли."""
+        target = max(0, int(target_len))
+        metro_1x = self._build_metro_1x_range(song, start_s, end_s)
+        if metro_1x.shape[0] == 0:
+            return np.zeros((target, 2), dtype=np.float32)
+        if abs(float(spd) - 1.0) < 1e-3:
+            stretched = metro_1x
+        else:
+            stretched = resample_fast(metro_1x, float(spd))
+        if stretched.shape[0] > target:
+            return np.ascontiguousarray(stretched[:target], dtype=np.float32)
+        if stretched.shape[0] < target:
+            pad = np.zeros((target - stretched.shape[0], 2), dtype=np.float32)
+            return np.vstack([stretched, pad]).astype(np.float32, copy=False)
+        return stretched
+
+    def _build_loop_buffers(
+        self,
+        song: Song,
+        start_s: int,
+        end_s: int,
+        spd: float,
+        gen: int,
+        cancelled=None,
+        allow_compute: bool = True,
+    ):
+        """C3: петля через LoopStretchCache (треки синтезатора + MP3).
+
+        Возвращает (track_bufs, metro_buf, mp3_loop) либо None, если петля не
+        поместилась в лимит кэша (> 30 с) или вычисление отменено.
+        """
+        sr = self._sample_rate()
+        # _track_buffers_1x собраны по возрастанию track.index — роли в том же порядке
+        roles = (
+            [tr.instrument_role for tr in sorted(song.tracks, key=lambda t: t.index)]
+            if song is not None and song.tracks
+            else []
+        )
+        track_bufs: list[np.ndarray] = []
+        for i, b in enumerate(self._track_buffers_1x):
+            role = roles[i] if i < len(roles) else ""
+            # Ударные (drums) не транспонируются, но замедляются по speed
+            pitch_i = effective_pitch_for_role(role, self._pitch_semitones)
+            buf = self._loop_cache.get_or_compute(
+                b,
+                start_s,
+                end_s,
+                spd,
+                pitch_i,
+                sample_rate=sr,
+                gen_id=gen,
+                is_cancelled=cancelled,
+                source_tag="synth:{0}".format(i),
+                allow_compute=allow_compute,
+            )
+            if buf is None:
+                return None
+            track_bufs.append(buf)
+        if not track_bufs:
+            return None
+        target_len = int(track_bufs[0].shape[0])
+        metro_buf = self._metro_for_loop(song, start_s, end_s, spd, target_len)
+
+        mp3_loop = None
+        mp3_src = self._mp3_buf
+        if mp3_src is not None and int(getattr(mp3_src, "shape", (0,))[0]) > 0:
+            m0, m1 = self._mp3_loop_range(start_s, end_s, sr)
+            mp3_loop = self._loop_cache.get_or_compute(
+                mp3_src,
+                m0,
+                m1,
+                spd,
+                self._pitch_semitones,
+                sample_rate=sr,
+                gen_id=gen,
+                is_cancelled=cancelled,
+                source_tag="mp3",
+                allow_compute=allow_compute,
+            )
+            if mp3_loop is None:
+                return None
+        return track_bufs, metro_buf, mp3_loop
+
+    def _apply_loop_buffers(
+        self,
+        track_bufs,
+        metro_buf,
+        mp3_loop,
+        gen: int,
+        start_s: int,
+        end_s: int,
+        audio_speed: float,
+        preroll_buf,
+        plan,
+        saved_sample,
+        is_loop: bool,
+        check_gen: bool = True,
+    ) -> bool:
+        """C3: публикация собранных буферов петли (generation + MP3-снимок)."""
+        if check_gen and self._build_gen != gen:
+            self._build_state = BuildState.CANCELLED
+            return False
+        self._preroll_total_samples = int(preroll_buf.shape[0])
+        self._publish_preroll_state(plan)
+        self._play_start_sample = int(start_s)
+        self.audio.metro_gain = 0.0 if self.metro_mode == "off" else self.metro_volume
+        self.audio.set_prepared_audio(
+            preroll_buf=preroll_buf,
+            track_bufs=track_bufs,
+            track_gains=self._compute_effective_gains(),
+            is_loop=bool(is_loop),
+            orig_start_sample=int(start_s),
+            orig_span_samples=max(1, int(end_s) - int(start_s)),
+            speed_factor=float(audio_speed),
+            target_orig_sample=saved_sample,
+            metro_buf=metro_buf,
+            preroll_each_loop=self._preroll_each_loop,
+        )
+        self._publish_loop_mp3_state(mp3_loop, start_s, end_s)
+        return True
+
     def attach_mp3(self, mp3_path, mp3_offset_ms: int = 0) -> bool:
         """C1: привязывает MP3/WAV к песне и запускает фоновое декодирование."""
         return self._attach_mp3_impl(Path(str(mp3_path)), int(mp3_offset_ms), None, persist=True)
@@ -519,6 +738,9 @@ class Transport:
             self._mp3_buf = None
             self._mp3_raw_buf = None
             self._mp3_aligned = False
+            self._mp3_loop_buf = None
+            self._mp3_loop_active = False
+            self._mp3_loop_state = None
             self._mp3_result = None
             self._mp3_binding = None
             self._sync_map = SyncMap()
@@ -546,6 +768,13 @@ class Transport:
                     store.set_binding(src_sha, tl_sha, binding)
         self._publish_mp3_state()
         self._rebuild_mp3_sync_async()
+        # C3: сдвиг MP3 изменился — loop-буфер MP3 устарел
+        self._clear_loop_mp3_state()
+        self._publish_mp3_state()
+        if self._tracks_ready and self.loop is not None and (
+            int(self._pitch_semitones) != 0 or abs(self.current_speed_factor - 1.0) > 1e-3
+        ):
+            self._rebuild_playback_buffer_async(keep_pos=True, with_preroll=False)
 
     def restore_mp3_binding(self) -> bool:
         """C1: восстанавливает привязку MP3 по (source_sha256, timeline_sha256)."""
@@ -584,6 +813,10 @@ class Transport:
             self._mp3_buf = result.buffer
             self._mp3_raw_buf = result.buffer
             self._mp3_aligned = False
+            # C3: новый буфер MP3 — прежний loop-буфер устарел
+            self._mp3_loop_buf = None
+            self._mp3_loop_active = False
+            self._mp3_loop_state = None
             duration = float(getattr(result, "duration_seconds", 0.0) or 0.0)
         self._publish_mp3_state()
         try:
@@ -592,6 +825,11 @@ class Transport:
             pass
         if len(self._sync_map) >= 2:
             self._rebuild_mp3_sync_async()
+        elif self._tracks_ready and self.loop is not None and (
+            int(self._pitch_semitones) != 0 or abs(self.current_speed_factor - 1.0) > 1e-3
+        ):
+            # C3: петля уже замедлена/транспонирована — собираем MP3-петлю заново
+            self._rebuild_playback_buffer_async(keep_pos=True, with_preroll=False)
 
     def _on_mp3_error(self, result: Mp3LoadResult) -> None:
         with self._mp3_lock:
@@ -600,6 +838,9 @@ class Transport:
             self._mp3_buf = None
             self._mp3_raw_buf = None
             self._mp3_aligned = False
+            self._mp3_loop_buf = None
+            self._mp3_loop_active = False
+            self._mp3_loop_state = None
             self._mp3_result = result
         self._publish_mp3_state()
         self._emit_mp3_error(
@@ -651,14 +892,23 @@ class Transport:
         visual = max(0, audible - int(self._offsets.sync_offset_samples(sr)))
 
         mp3_len = 0
-        buf = self._mp3_buf
+        loop_buf = self._mp3_loop_buf if (self._mp3_loop_active and self._mp3_loop_buf is not None) else None
+        buf = loop_buf if loop_buf is not None else self._mp3_buf
         if buf is not None:
             try:
                 mp3_len = int(buf.shape[0])
             except Exception:
                 mp3_len = 0
         if mp3_len > 0:
-            if self._mp3_aligned:
+            if loop_buf is not None:
+                # C3: в петле играет отдельный loop-буфер MP3 -> позиция по его снимку
+                state = self._mp3_loop_state
+                if state is not None:
+                    mp3_sample = int(state[2] + int(audible) * float(state[1]))
+                else:
+                    mp3_sample = 0
+                mp3_sample = max(0, min(mp3_sample, mp3_len - 1))
+            elif self._mp3_aligned:
                 # C2: выровненный по карте буфер индексируется позицией табулатуры
                 # (mp3_offset_samples уже запечён в буфер при выравнивании)
                 mp3_sample = max(0, min(int(audible), mp3_len - 1))
@@ -736,6 +986,8 @@ class Transport:
             self.current_speed_factor = new_s
             if self.loop is not None:
                 self.loop.speed_factor = new_s
+                # C3: скорость входит в LoopKey — освобождаем записи прежней скорости
+                self._loop_cache.invalidate(self.loop.start_sample, self.loop.end_sample)
             self._rebuild_playback_buffer_async(keep_pos=True, with_preroll=False)
 
     def update_mixer_channel(self, track_idx: int, volume: float, muted: bool, solo: bool) -> None:
@@ -808,6 +1060,11 @@ class Transport:
         self._track_buffers_1x = []
         del old_buffers
         self._stretch_cache.clear()
+        # C3: сбрасываем кэш петель и loop-буфер MP3 (память освобождается)
+        self._loop_cache.clear()
+        self._mp3_loop_buf = None
+        self._mp3_loop_active = False
+        self._mp3_loop_state = None
         self._mp3_buf = None
         self._mp3_raw_buf = None
         self._mp3_aligned = False
@@ -1031,6 +1288,19 @@ class Transport:
             take = min(total, metro_buf.shape[0])
             if take > 0:
                 mix[:take] += metro_buf[:take] * self.metro_volume
+        # C3: музыкальный разгон звучит в том же строе, что и петля (длина сохраняется)
+        pitch = int(self._pitch_semitones)
+        if pitch != 0 and mix.shape[0] > 0:
+            try:
+                shifted, _status = pitch_shift(mix, pitch, sr)
+            except Exception:
+                shifted = None
+            if shifted is not None and int(getattr(shifted, "shape", (0,))[0]) > 0:
+                if shifted.shape[0] >= total:
+                    mix = np.ascontiguousarray(shifted[:total], dtype=np.float32)
+                else:
+                    pad = np.zeros((total - shifted.shape[0], shifted.shape[1]), dtype=np.float32)
+                    mix = np.vstack([shifted, pad]).astype(np.float32, copy=False)
         return mix
 
     # --- Слайсинг с WSOLA ---
@@ -1042,6 +1312,7 @@ class Transport:
         end_s: int,
         speed: float,
         allow_wsola_compute: bool = True,
+        pitch_ratio: float = 1.0,
     ) -> tuple[list[np.ndarray], np.ndarray]:
         if not self._track_buffers_1x:
             return [], np.zeros((0, 2), dtype=np.float32)
@@ -1054,12 +1325,24 @@ class Transport:
 
         metro_1x = self._build_metro_1x_range(song, s0, s1)
 
-        if abs(speed - 1.0) < 1e-3:
+        # C3: pitch_ratio != 1.0 — транспонирование только ресемплом (без WSOLA);
+        # WSOLA + pitch для петель делает кэш петель (LoopStretchCache).
+        try:
+            ratio = float(pitch_ratio)
+        except (TypeError, ValueError):
+            ratio = 1.0
+        ratio = max(0.10, min(2.5, ratio))
+        has_pitch = abs(ratio - 1.0) > 1e-6
+        combined = max(0.10, float(speed) * ratio)
+
+        if abs(speed - 1.0) < 1e-3 and not has_pitch:
             return [b[s0:s1] for b in self._track_buffers_1x], metro_1x
 
-        target_len = max(1, int(round(orig_span / max(0.10, float(speed)))))
-        use_wsola = (orig_span >= MIN_SAMPLES_FOR_WSOLA) and (
-            orig_span <= int(MAX_STRETCH_SECONDS * sr)
+        target_len = max(1, int(round(orig_span / combined)))
+        use_wsola = (
+            (not has_pitch)
+            and (orig_span >= MIN_SAMPLES_FOR_WSOLA)
+            and (orig_span <= int(MAX_STRETCH_SECONDS * sr))
         )
 
         track_bufs: list[np.ndarray] = []
@@ -1086,12 +1369,12 @@ class Transport:
                     continue
             if self._last_stretch_engine != "wsola":
                 self._last_stretch_engine = "resample"
-            track_bufs.append(resample_fast(sliced, speed))
+            track_bufs.append(resample_fast(sliced, combined))
 
         if metro_1x.shape[0] == 0:
             metro_stretched = np.zeros((target_len, 2), dtype=np.float32)
         else:
-            metro_stretched = resample_fast(metro_1x, speed)
+            metro_stretched = resample_fast(metro_1x, combined)
             if metro_stretched.shape[0] > target_len:
                 metro_stretched = metro_stretched[:target_len]
             elif metro_stretched.shape[0] < target_len:
@@ -1138,29 +1421,52 @@ class Transport:
                 preroll_buf = self._build_count_in_buffer(
                     song, plan, spd, allow_wsola_compute=True
                 )
-                track_bufs, metro_buf = self._slice_tracks_and_metro(
-                    song, start_s, end_s, spd, allow_wsola_compute=True
-                )
+                pitch = int(self._pitch_semitones)
+                ratio = self._pitch_ratio()
+                combined = max(0.10, float(spd) * ratio)
+
+                # C3: петля со speed/pitch -> кэш петель (один проход WSOLA, MP3 тоже)
+                loop_path_used = False
+                mp3_loop = None
+                if is_loop and (pitch != 0 or abs(spd - 1.0) > 1e-3):
+                    def _cancelled() -> bool:
+                        return self._build_gen != gen
+
+                    built = self._build_loop_buffers(
+                        song, start_s, end_s, spd, gen, _cancelled, allow_compute=True
+                    )
+                    if built is not None:
+                        track_bufs, metro_buf, mp3_loop = built
+                        loop_path_used = True
+                if not loop_path_used:
+                    track_bufs, metro_buf = self._slice_tracks_and_metro(
+                        song,
+                        start_s,
+                        end_s,
+                        spd,
+                        allow_wsola_compute=True,
+                        pitch_ratio=(1.0 if is_loop else ratio),
+                    )
                 if self._build_gen != gen:
                     self._build_state = BuildState.CANCELLED
                     return
 
-                self._preroll_total_samples = int(preroll_buf.shape[0])
-                self._publish_preroll_state(plan)
-                self._play_start_sample = start_s
-                self.audio.metro_gain = 0.0 if self.metro_mode == "off" else self.metro_volume
-                self.audio.set_prepared_audio(
-                    preroll_buf=preroll_buf,
-                    track_bufs=track_bufs,
-                    track_gains=self._compute_effective_gains(),
-                    is_loop=is_loop,
-                    orig_start_sample=start_s,
-                    orig_span_samples=(end_s - start_s),
-                    speed_factor=spd,
-                    target_orig_sample=saved_sample,
-                    metro_buf=metro_buf,
-                    preroll_each_loop=self._preroll_each_loop,
+                audio_speed = spd if loop_path_used else combined
+                published = self._apply_loop_buffers(
+                    track_bufs,
+                    metro_buf,
+                    mp3_loop,
+                    gen,
+                    start_s,
+                    end_s,
+                    audio_speed,
+                    preroll_buf,
+                    plan,
+                    saved_sample,
+                    is_loop,
                 )
+                if not published:
+                    return
                 self._build_state = BuildState.READY
                 if callable(on_done):
                     on_done()
@@ -1200,6 +1506,11 @@ class Transport:
             return self.loop
 
         self.current_speed_factor = spd
+        prev_start = self.loop.start_sample if self.loop is not None else -1
+        prev_end = self.loop.end_sample if self.loop is not None else -1
+        if prev_start != s0 or prev_end != s1:
+            # C3: границы петли изменились — инвалидируем только пересекающиеся записи
+            self._loop_cache.invalidate(start_sample=s0, end_sample=s1)
         self.loop = LoopRegion(start_sample=s0, end_sample=s1, speed_factor=spd)
         cur = self.audible_sample_pos
         inside = self._is_playing and (s0 <= cur < s1)
@@ -1249,9 +1560,30 @@ class Transport:
 
         plan = self._count_in_plan(song, actual_start, spd)
         preroll_buf = self._build_count_in_buffer(song, plan, spd, allow_wsola_compute=False)
-        track_bufs, metro_buf = self._slice_tracks_and_metro(
-            song, actual_start, end_s, spd, allow_wsola_compute=False
-        )
+
+        pitch = int(self._pitch_semitones)
+        ratio = self._pitch_ratio()
+        combined = max(0.10, float(spd) * ratio)
+        loop_built = False
+        mp3_loop = None
+        if is_loop and (pitch != 0 or abs(spd - 1.0) > 1e-3):
+            # C3: петля со speed/pitch — берём из кэша (обычно прогрет фоновой сборкой)
+            built = self._build_loop_buffers(
+                song, actual_start, end_s, spd, self._build_gen, None, allow_compute=True
+            )
+            if built is not None:
+                track_bufs, metro_buf, mp3_loop = built
+                loop_built = True
+        if not loop_built:
+            track_bufs, metro_buf = self._slice_tracks_and_metro(
+                song,
+                actual_start,
+                end_s,
+                spd,
+                allow_wsola_compute=False,
+                pitch_ratio=(1.0 if is_loop else ratio),
+            )
+        audio_speed = spd if loop_built else combined
 
         self._preroll_total_samples = int(preroll_buf.shape[0])
         self._publish_preroll_state(plan)
@@ -1264,11 +1596,12 @@ class Transport:
             is_loop=is_loop,
             orig_start_sample=actual_start,
             orig_span_samples=(end_s - actual_start),
-            speed_factor=spd,
+            speed_factor=audio_speed,
             target_orig_sample=None,
             metro_buf=metro_buf,
             preroll_each_loop=self._preroll_each_loop,
         )
+        self._publish_loop_mp3_state(mp3_loop, actual_start, end_s)
         self.audio.start()
         self._is_playing = True
 

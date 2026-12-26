@@ -23,19 +23,32 @@ def resample_fast(buf: np.ndarray, speed: float) -> np.ndarray:
     return buf[idx].astype(np.float32, copy=False)
 
 
-def stretch_wsola(buf: np.ndarray, speed: float, sample_rate: int) -> tuple[np.ndarray, str, str]:
+def stretch_wsola(
+    buf: np.ndarray,
+    speed: float,
+    sample_rate: int,
+    max_seconds: Optional[float] = None,
+    min_samples: int = MIN_SAMPLES_FOR_WSOLA,
+) -> tuple[np.ndarray, str, str]:
     """
     Pitch-preserving time-stretch через audiotsm WSOLA.
     Возвращает (буфер, движок, ошибка).
     движок = 'wsola' | 'resample' | 'none'.
     Выход: точно (round(N / speed), channels) float32.
+
+    C3: max_seconds / min_samples — необязательные границы (по умолчанию
+    MAX_STRETCH_SECONDS и MIN_SAMPLES_FOR_WSOLA) для вызова из core/pitch_shift.py,
+    где после ресемпла вход может быть длиннее 30 секунд. Старые вызовы
+    stretch_wsola(buf, speed, sr) работают как раньше.
     """
     if buf.shape[0] == 0 or abs(speed - 1.0) < 1e-3:
         return buf.astype(np.float32, copy=False), "none", ""
 
     n = buf.shape[0]
     target_len = max(1, int(round(n / max(0.10, float(speed)))))
-    if n < MIN_SAMPLES_FOR_WSOLA or n > int(MAX_STRETCH_SECONDS * float(sample_rate)):
+    limit_sec = MAX_STRETCH_SECONDS if max_seconds is None else float(max_seconds)
+    min_len = max(0, int(min_samples))
+    if n < min_len or n > int(limit_sec * float(sample_rate)):
         return resample_fast(buf, speed), "resample", "len_out_of_range"
 
     try:

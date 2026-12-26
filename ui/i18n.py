@@ -79,6 +79,12 @@ STRINGS: dict[str, dict[str, str]] = {
         "sync_mode_hint": "Синхронизация: ЛКМ — точка, тянуть — сдвиг, ПКМ — удалить, 2×ЛКМ — сброс",
         "sync_need_mp3": "Сначала привяжите MP3",
         "sync_points_count": "Точек синхронизации: {0}",
+        # C3: транспонирование (только звук, табы не меняются)
+        "pitch_label": "Строй",
+        "pitch_reset_btn": "Сброс строя на 0",
+        "pitch_suffix": " ст",
+        "pitch_tooltip": "Транспонирование ±6 полутонов (только звук, табы не меняются)",
+        "pitch_status": "Строй: {0:+d}",
     },
     "en": {
         "lang_btn": "🇬🇧 EN",
@@ -155,6 +161,12 @@ STRINGS: dict[str, dict[str, str]] = {
         "sync_mode_hint": "Sync: click — add point, drag — move, RMB — delete, double-click — reset",
         "sync_need_mp3": "Attach an MP3 first",
         "sync_points_count": "Sync points: {0}",
+        # C3: transpose (audio only, tabs stay unchanged)
+        "pitch_label": "Transpose",
+        "pitch_reset_btn": "Reset transpose to 0",
+        "pitch_suffix": " st",
+        "pitch_tooltip": "Transpose ±6 semitones (audio only, tabs stay unchanged)",
+        "pitch_status": "Transpose: {0:+d}",
     },
 }
 

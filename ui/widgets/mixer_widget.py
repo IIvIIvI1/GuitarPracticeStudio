@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 
 from core.models import Track
 from ui.widgets.mp3_controls_widget import Mp3ControlsWidget
+from ui.widgets.pitch_control_widget import PitchControlWidget
 
 
 class MixerWidget(QScrollArea):
@@ -50,6 +51,17 @@ class MixerWidget(QScrollArea):
         self.mp3_panel = Mp3ControlsWidget(self._mp3_card)
         ml.addWidget(self.mp3_panel)
         self._layout.insertWidget(0, self._mp3_card)
+
+        # C3: карточка транспонирования ±6 полутонов (тоже не пересоздаётся в set_tracks)
+        self._pitch_card = QFrame()
+        self._pitch_card.setProperty("class", "DockCard")
+        self._pitch_card.setFixedWidth(190)
+        pl = QVBoxLayout(self._pitch_card)
+        pl.setContentsMargins(8, 5, 8, 5)
+        pl.setSpacing(2)
+        self.pitch_panel = PitchControlWidget(self._pitch_card)
+        pl.addWidget(self.pitch_panel)
+        self._layout.insertWidget(0, self._pitch_card)
 
     def set_tracks(self, tracks: list[Track]) -> None:
         # Удаляем только карточки дорожек (карточка MP3 остаётся на месте)

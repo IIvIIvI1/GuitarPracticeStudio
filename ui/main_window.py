@@ -370,6 +370,8 @@ class MainWindow(QMainWindow):
         self.mp3_offset_ms: int = 0
         # C2: режим редактирования опорных точек синхронизации (сессионный флаг)
         self.sync_edit_mode: bool = False
+        # C3: транспонирование ±6 полутонов (только звук, Song и табы не меняются)
+        self.pitch_semitones: int = 0
 
         ensure_icon_files()
 
@@ -767,6 +769,8 @@ class MainWindow(QMainWindow):
         self.mixer_panel.mp3_panel.mp3_load_requested.connect(self._on_mp3_load_requested)
         self.mixer_panel.mp3_panel.mp3_remove_requested.connect(self._on_mp3_remove_requested)
         self.mixer_panel.mp3_panel.balance_changed.connect(self._on_mp3_balance_changed)
+        # C3: транспонирование ±6 полутонов
+        self.mixer_panel.pitch_panel.pitch_changed.connect(self._on_pitch_changed)
         main_lay.addWidget(self.mixer_panel)
 
         # ===== Нижний транспортный док (3 карточки) =====
@@ -1002,6 +1006,7 @@ class MainWindow(QMainWindow):
         self._refresh_resume_button()
         self.minimap.set_language(self.lang)
         self.mixer_panel.mp3_panel.set_language(self.lang)
+        self.mixer_panel.pitch_panel.set_language(self.lang)
         self._sync_minimap_loop_visuals()
         self._update_mix_summary()
         self._update_speed_label()
@@ -1056,6 +1061,14 @@ class MainWindow(QMainWindow):
         mix_txt = self._safe_tr(mix_keys[idx_mix], mix_fb[idx_mix], mix_fb[idx_mix])
         met_txt = self._safe_tr(metro_keys[idx_met], met_fb[idx_met], met_fb[idx_met])
         ci_txt = self._count_in_suffix()
+        # C3: подпись текущего строя (только если транспонирование включено)
+        pitch_txt = ""
+        if int(getattr(self, "pitch_semitones", 0) or 0) != 0:
+            tpl = self._safe_tr("pitch_status", "Строй: {0:+d}", "Transpose: {0:+d}")
+            try:
+                pitch_txt = " · " + tpl.format(int(self.pitch_semitones))
+            except Exception:
+                pitch_txt = " · {0:+d}".format(int(self.pitch_semitones))
         focus_txt = ""
         if self.focus_mode:
             focus_txt = f" · {self._safe_tr('focus_hint', 'Фокус: F11/Esc — вернуть карточки', 'Focus: F11/Esc to restore panels')}"
@@ -1080,7 +1093,7 @@ class MainWindow(QMainWindow):
                 cnt = str(n)
             sync_edit_txt = f" · {hint} · {cnt}"
         self.status_info_lbl.setText(
-            f"{mix_txt} · {met_txt}{ci_txt}{lp_txt}{sync_txt}{focus_txt}{sync_edit_txt}"
+            f"{mix_txt} · {met_txt}{ci_txt}{lp_txt}{sync_txt}{pitch_txt}{focus_txt}{sync_edit_txt}"
         )
 
     # --- Главное меню ⋯ ---
@@ -1605,6 +1618,36 @@ class MainWindow(QMainWindow):
     def _change_mp3_offset(self, delta: int) -> None:
         self._set_mp3_offset(self.mp3_offset_ms + int(delta))
 
+    # --- C3: транспонирование ±6 полутонов (только звук) ---
+
+    def _on_pitch_changed(self, semitones: int) -> None:
+        """Спинбокс «Строй» изменился — применяем к Transport (Song не меняется)."""
+        try:
+            value = int(semitones)
+        except (TypeError, ValueError):
+            value = 0
+        self.pitch_semitones = value
+        if self.transport is not None:
+            try:
+                self.transport.set_pitch(value)
+            except Exception:
+                pass
+        self._update_mix_summary()
+
+    def _wire_transport_pitch(self) -> None:
+        """Переносит текущий строй на новый Transport и синхронизирует виджет."""
+        try:
+            self.mixer_panel.pitch_panel.set_pitch(self.pitch_semitones)
+        except Exception:
+            pass
+        t = self.transport
+        if t is None:
+            return
+        try:
+            t.set_pitch(self.pitch_semitones)
+        except Exception:
+            pass
+
     # --- C2: редактор опорных точек синхронизации ---
 
     def _tab_total_samples(self) -> int:
@@ -1827,6 +1870,7 @@ class MainWindow(QMainWindow):
             else:
                 self.warn_banner.setVisible(False)
             self._wire_transport_mp3()
+            self._wire_transport_pitch()
             self.mixer_panel.set_tracks(song.tracks)
             self.active_track_idx = keep_exercise.track_index if keep_exercise else 0
             self.current_seg_idx = 0
@@ -2173,6 +2217,7 @@ class MainWindow(QMainWindow):
         self.transport.set_sync_offset_ms(self.sync_offset_ms)
         song = self.song_handle.get_song()
         self._wire_transport_mp3()
+        self._wire_transport_pitch()
         self.mixer_panel.set_tracks(song.tracks)
         self.active_track_idx = 0
         self.current_seg_idx = 0
