@@ -83,6 +83,12 @@ STRINGS: dict[str, dict[str, str]] = {
         "sync_zoom_label": "Зум",
         "sync_zoom_hint": "Масштаб: 1x / 2x / 4x · колесо — прокрутка · 2×ЛКМ — 1x",
         "sync_banner_prefix": "Синхронизация",
+        # C3.3: авто-оценка сдвига MP3 по пикам атак
+        "sync_auto_offset": "Авто-оценка сдвига MP3",
+        "sync_auto_offset_hint": "Найти сдвиг по пикам атак (±300 мс)",
+        "sync_auto_offset_result": "Сдвиг MP3: {0:+d} мс",
+        "sync_auto_offset_low": "Слабое совпадение пиков — проверьте сдвиг вручную",
+        "sync_auto_offset_pending": "Пики MP3 ещё считаются — повторите через секунду",
         # C3.2: каподастр (подпись на грифе)
         "capo_badge": "Капо {0}",
         # C3: транспонирование (только звук, табы не меняются)
@@ -171,6 +177,12 @@ STRINGS: dict[str, dict[str, str]] = {
         "sync_zoom_label": "Zoom",
         "sync_zoom_hint": "Zoom: 1x / 2x / 4x · wheel — scroll · double-click — 1x",
         "sync_banner_prefix": "Sync",
+        # C3.3: auto-estimate MP3 offset by attack peaks
+        "sync_auto_offset": "Auto-estimate MP3 offset",
+        "sync_auto_offset_hint": "Align by attack peaks (±300 ms)",
+        "sync_auto_offset_result": "MP3 offset: {0:+d} ms",
+        "sync_auto_offset_low": "Weak peak match — verify offset manually",
+        "sync_auto_offset_pending": "MP3 peaks are still being computed — try again in a second",
         # C3.2: capo badge on the fretboard
         "capo_badge": "Capo {0}",
         # C3: transpose (audio only, tabs stay unchanged)

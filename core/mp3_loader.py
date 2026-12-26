@@ -9,7 +9,11 @@
   * отмена — по монотонному gen_id (Transport._mp3_gen): результат публикуется
     (on_ready / on_error / on_progress) только если gen_id всё ещё актуален;
   * чтение целиком (частичное чтение не поддерживается), размер контролируется
-    до чтения (оценка по длительности) и после (data.nbytes).
+    до чтения (оценка по длительности) и после (data.nbytes);
+  * C3.3: безопасная пиковая нормализация — тихие записи подтягиваются к
+    TARGET_PEAK = 0.89 (-1 dBFS), но не громче чем на MAX_NORM_GAIN = 6.0
+    (+15.5 дБ, чтобы не разгонять фоновый шум); громче TARGET_PEAK — ослабляются;
+    тишина (peak <= PEAK_FLOOR) не трогается (деления на ноль нет).
 """
 
 from __future__ import annotations
@@ -58,6 +62,11 @@ class Mp3Loader:
     TARGET_CHANNELS = 2
     MAX_MEMORY_BYTES = 500 * 1024 * 1024
     MAX_DURATION_SECONDS = 900.0
+    # C3.3: пиковая нормализация (см. docstring модуля)
+    TARGET_PEAK = 0.89
+    MAX_NORM_GAIN = 6.0
+    PEAK_FLOOR = 1e-4
+    NORM_CHUNK_FRAMES = 262144
 
     def __init__(
         self,
@@ -183,6 +192,42 @@ class Mp3Loader:
             except Exception:
                 pass
 
+    def _normalize_peak_inplace(self, buffer: np.ndarray) -> float:
+        """C3.3: пиковая нормализация буфера на месте; возвращает применённый gain.
+
+        peak = max|buffer| считается чанками (без временной копии всего буфера):
+          * peak <= PEAK_FLOOR (тишина) — буфер не меняется;
+          * PEAK_FLOOR < peak < TARGET_PEAK — gain = min(TARGET_PEAK / peak, MAX_NORM_GAIN);
+          * peak > TARGET_PEAK (клиппинг) — ослабление до TARGET_PEAK.
+        """
+        try:
+            frames = int(buffer.shape[0])
+        except Exception:
+            return 1.0
+        if frames <= 0:
+            return 1.0
+        chunk = max(1, int(self.NORM_CHUNK_FRAMES))
+        peak = 0.0
+        for start in range(0, frames, chunk):
+            part = buffer[start : start + chunk]
+            if part.size:
+                local = float(np.max(np.abs(part)))
+                if local > peak:
+                    peak = local
+        if peak <= float(self.PEAK_FLOOR):
+            return 1.0
+        target = float(self.TARGET_PEAK)
+        if peak < target:
+            gain = min(target / peak, float(self.MAX_NORM_GAIN))
+        else:
+            gain = target / peak
+        if abs(gain - 1.0) <= 1e-6:
+            return 1.0
+        gain32 = np.float32(gain)
+        for start in range(0, frames, chunk):
+            buffer[start : start + chunk] *= gain32
+        return float(gain)
+
     def _load_sync(self, path: Path, gen: int) -> None:
         """Воркер: info -> лимиты -> чтение -> каналы -> ресемплинг -> публикация."""
         try:
@@ -284,6 +329,8 @@ class Mp3Loader:
                 self._publish_error(gen, "Файл слишком большой для памяти", "mp3_err_too_big")
                 return
 
+            # C3.3: безопасная пиковая нормализация (float32 stereo 48 кГц, до публикации)
+            self._normalize_peak_inplace(data)
             self._publish_progress(gen, 1.0)
             result = Mp3LoadResult(
                 state=LoadState.READY,

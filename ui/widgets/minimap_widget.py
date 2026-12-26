@@ -1,3 +1,4 @@
+import numpy as np
 from PySide6.QtCore import Qt, QRectF, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import QWidget
@@ -14,6 +15,9 @@ WIDGET_HEIGHT = 58        # C3.2: компактная высота в обыч�
 WIDGET_HEIGHT_SYNC = 96   # C3.2: раскрытие только в режиме редактирования синхронизации
 STRIP_H_REF = 24.0        # высота полосы секций при 96 px (масштабируется от высоты)
 ZOOM_LEVELS = (1, 2, 4)   # C3.1: горизонтальный зум в режиме синхронизации
+PEAK_STRIP_H = 18.0       # C3.3: полоса пиков Tab/MP3 под телом карты (sync-режим)
+PEAK_ROW_GAP = 2.0        # C3.3: зазор между полосами пиков Tab и MP3
+PEAK_COLUMN_W = 1.0       # C3.3: ширина столбика пика (1 px)
 
 # Палитра секций: ключевые слова названия (ru + en) -> индекс цвета
 _SECTION_KEYWORDS = (
@@ -103,6 +107,15 @@ class MinimapWidget(QWidget):
         self._sync_overlay.setVisible(False)
         self._sync_overlay.sync_map_changed.connect(self._on_sync_map_changed)
 
+        # C3.3: пиковые огибающие Tab/MP3 (полоса под телом карты в sync-режиме)
+        self._tab_env = None
+        self._mp3_env = None
+        self._mp3_offset_ms = 0
+        self._peak_rects_tab = []
+        self._peak_rects_mp3 = []
+        self._peak_strip_top = 0.0
+        self._peak_strip_bottom = 0.0
+
         # Кэш отрисовки и геометрии (в paintEvent ничего не создаём)
         self._inner_x = CARD_PAD
         self._inner_w = 10.0
@@ -138,6 +151,10 @@ class MinimapWidget(QWidget):
         self._brush_future = QBrush(QColor(59, 49, 43, 170))
 
         self._pen_playhead = QPen(QColor("#10b981"), 2.2)
+
+        # C3.3: полупрозрачные кисти полосы пиков (Tab — изумруд, MP3 — светло-изумруд)
+        self._brush_peak_tab = QBrush(QColor(16, 185, 129, 150))
+        self._brush_peak_mp3 = QBrush(QColor(52, 211, 153, 170))
 
         self._sec_font = QFont("Segoe UI", 8)
         self._sec_fm = QFontMetrics(self._sec_font)
@@ -282,6 +299,8 @@ class MinimapWidget(QWidget):
     def set_sync_map(self, sync_map) -> None:
         """Передаёт карту опорных точек в overlay (без эмита sync_map_changed)."""
         self._sync_overlay.set_sync_map(sync_map)
+        # C3.3: окно пиков MP3 зависит от карты — пересчитываем кэш
+        self._rebuild_peak_rects()
         self.update()
 
     def set_durations(self, tab_samples: int, mp3_samples: int) -> None:
@@ -298,6 +317,35 @@ class MinimapWidget(QWidget):
         self._sync_overlay.set_song_duration(self._tab_total, self._mp3_total)
         self._sync_overlay_view()
         self._rebuild_geometry()
+        self.update()
+
+    # --- C3.3: пиковые огибающие Tab/MP3 на мини-карте ---
+
+    @property
+    def peak_rects_tab(self) -> list:
+        """Кэш прямоугольников пиков Tab (только чтение; используется тестами)."""
+        return self._peak_rects_tab
+
+    @property
+    def peak_rects_mp3(self) -> list:
+        """Кэш прямоугольников пиков MP3 (только чтение; используется тестами)."""
+        return self._peak_rects_mp3
+
+    def has_peaks(self) -> bool:
+        return bool(self._peak_rects_tab or self._peak_rects_mp3)
+
+    def set_peak_envelopes(self, tab_env=None, mp3_env=None, mp3_offset_ms: int = 0) -> None:
+        """C3.3: огибающие пиков Tab/MP3 и сдвиг MP3 для полосы под картой.
+
+        Рисуются только в режиме синхронизации (set_sync_editing_enabled(True)).
+        """
+        self._tab_env = tab_env
+        self._mp3_env = mp3_env
+        try:
+            self._mp3_offset_ms = int(mp3_offset_ms or 0)
+        except (TypeError, ValueError):
+            self._mp3_offset_ms = 0
+        self._rebuild_peak_rects()
         self.update()
 
     # --- C3.1: горизонтальный зум 1x/2x/4x и прокрутка видимого окна ---
@@ -401,6 +449,8 @@ class MinimapWidget(QWidget):
             self.sync_map_changed.emit(sync_map)
         except Exception:
             pass
+        # C3.3: карта изменилась — пересчитываем окно пиков MP3
+        self._rebuild_peak_rects()
         self.update()
 
     # --- Геометрия (пересчитывается только при resize/смене данных/состояния) ---
@@ -434,7 +484,15 @@ class MinimapWidget(QWidget):
         strip_h = max(12.0, STRIP_H_REF * (h / 96.0))
         self._strip_bottom = STRIP_TOP + strip_h
         self._body_top = self._strip_bottom + 2.0
-        self._body_bottom = max(self._body_top + 6.0, h - CARD_PAD)
+        # C3.3: в режиме синхронизации снизу резервируем полосу пиков Tab/MP3
+        peak_reserve = PEAK_STRIP_H if self._sync_editing else 0.0
+        self._body_bottom = max(self._body_top + 6.0, h - CARD_PAD - peak_reserve)
+        if self._sync_editing:
+            self._peak_strip_top = self._body_bottom + 1.0
+            self._peak_strip_bottom = max(self._peak_strip_top, h - CARD_PAD)
+        else:
+            self._peak_strip_top = 0.0
+            self._peak_strip_bottom = 0.0
         self._update_view_ratios()
 
         self._card_rect = QRectF(0.5, 0.5, max(1.0, w - 1.0), max(1.0, h - 1.0))
@@ -493,7 +551,94 @@ class MinimapWidget(QWidget):
                 bars.append((i, step, QRectF(bx, by, bw, bh)))
         self._bars = bars
 
+        self._rebuild_peak_rects()
         self._rebuild_overlay_rects()
+
+    def _build_peak_row(self, env, window, top: float, row_h: float) -> list:
+        """C3.3: прямоугольники одной полосы пиков для окна window=(start, span)."""
+        if env is None or getattr(env, "is_empty", True):
+            return []
+        try:
+            win_start = int(window[0])
+            win_span = int(window[1])
+        except (TypeError, ValueError):
+            return []
+        if win_span <= 0:
+            return []
+        peaks = np.asarray(getattr(env, "peaks", ()), dtype=np.int64)
+        strengths = np.asarray(getattr(env, "strengths", ()), dtype=np.float32)
+        if peaks.size == 0 or strengths.size != peaks.size:
+            return []
+        cols = max(1, int(round(float(self._inner_w))))
+        step = float(win_span) / float(cols)
+        if step <= 0.0:
+            return []
+        edges = win_start + np.arange(cols + 1, dtype=np.float64) * step
+        idx = np.searchsorted(peaks, edges, side="left")
+        rects = []
+        x0 = float(self._inner_x)
+        bottom = top + row_h
+        for c in range(cols):
+            a = int(idx[c])
+            b = int(idx[c + 1])
+            if b <= a:
+                continue
+            h = float(np.max(strengths[a:b])) * row_h
+            if h < 1.0:
+                continue
+            rects.append(QRectF(x0 + float(c), bottom - h, PEAK_COLUMN_W, h))
+        return rects
+
+    def _rebuild_peak_rects(self) -> None:
+        """C3.3: пересчёт прямоугольников пиков (только вне paintEvent)."""
+        if not self._sync_editing:
+            self._peak_rects_tab = []
+            self._peak_rects_mp3 = []
+            return
+        strip_h = max(1.0, float(self._peak_strip_bottom - self._peak_strip_top))
+        row_h = max(1.0, (strip_h - PEAK_ROW_GAP) / 2.0)
+        tab_top = float(self._peak_strip_top)
+        mp3_top = tab_top + row_h + PEAK_ROW_GAP
+
+        tab_total = int(self._tab_total or 0)
+        if tab_total <= 0 and self._tab_env is not None:
+            tab_total = int(getattr(self._tab_env, "duration_samples", 0) or 0)
+        if self._zoom > 1 and tab_total > 0:
+            span = self.view_span_samples()
+            start = max(0, min(int(self._view_start_sample), max(0, tab_total - span)))
+            tab_win = (start, span)
+        else:
+            tab_win = (0, tab_total)
+
+        tab_rects = self._build_peak_row(self._tab_env, tab_win, tab_top, row_h)
+
+        mp3_rects = []
+        if (
+            self._mp3_env is not None
+            and not getattr(self._mp3_env, "is_empty", True)
+            and tab_total > 0
+            and tab_win[1] > 0
+        ):
+            sr = int(getattr(self._mp3_env, "sample_rate", 48000) or 48000)
+            off_s = int(round(float(self._mp3_offset_ms) * sr / 1000.0))
+            smap = self._sync_overlay.sync_map
+            t0 = int(tab_win[0])
+            t1 = int(tab_win[0] + tab_win[1])
+            try:
+                m0 = int(round(float(smap.tab_to_mp3(t0 + off_s))))
+                m1 = int(round(float(smap.tab_to_mp3(t1 + off_s))))
+            except Exception:
+                m0, m1 = t0 + off_s, t1 + off_s
+            mp3_len = int(getattr(self._mp3_env, "duration_samples", 0) or 0)
+            if mp3_len > 0:
+                m0 = max(0, min(m0, mp3_len))
+                m1 = max(0, min(m1, mp3_len))
+            if m1 > m0:
+                mp3_rects = self._build_peak_row(
+                    self._mp3_env, (m0, m1 - m0), mp3_top, row_h
+                )
+        self._peak_rects_tab = tab_rects
+        self._peak_rects_mp3 = mp3_rects
 
     def _rebuild_overlay_rects(self) -> None:
         total = len(self._segments)
@@ -718,6 +863,18 @@ class MinimapWidget(QWidget):
             p.setPen(self._pen_loop)
             p.setBrush(self._brush_loop_preview)
             p.drawRoundedRect(self._preview_rect, 4, 4)
+
+        # C3.3: полоса пиков Tab/MP3 в режиме синхронизации (только чтение кэша)
+        if self._peak_rects_tab or self._peak_rects_mp3:
+            p.setPen(Qt.NoPen)
+            if self._peak_rects_tab:
+                p.setBrush(self._brush_peak_tab)
+                for rect in self._peak_rects_tab:
+                    p.drawRect(rect)
+            if self._peak_rects_mp3:
+                p.setBrush(self._brush_peak_mp3)
+                for rect in self._peak_rects_mp3:
+                    p.drawRect(rect)
 
         # Вертикальный бегунок текущей позиции
         p.setPen(self._pen_playhead)

@@ -3,7 +3,8 @@
 Фикстуры создаются на лету (soundfile.write) в TemporaryDirectory — бинарники
 в репозиторий не попадают. Проверяется: numpy-ресемплинг (44.1/96/22.05 -> 48),
 mono -> stereo, отмена по gen_id, лимиты памяти и длительности, ошибки файлов,
-отсутствие scipy/librosa в исходнике.
+отсутствие scipy/librosa в исходнике, а также C3.3-пиковая нормализация
+(тихий сигнал -> TARGET_PEAK, сверхтихий ограничен MAX_NORM_GAIN, тишина безопасна).
 """
 
 import os
@@ -25,11 +26,11 @@ if ROOT not in sys.path:
 from core.mp3_loader import LoadState, Mp3Loader, Mp3LoadResult
 
 
-def _write_wav(path, sr, channels, seconds=0.5, freq=440.0):
-    """Создаёт тестовый WAV (float32) с синусоидой."""
+def _write_wav(path, sr, channels, seconds=0.5, freq=440.0, amplitude=0.5):
+    """Создаёт тестовый WAV (float32) с синусоидой заданной амплитуды."""
     n = max(1, int(round(sr * seconds)))
     t = np.arange(n, dtype=np.float64) / float(sr)
-    wave = (0.5 * np.sin(2.0 * np.pi * freq * t)).astype(np.float32)
+    wave = (amplitude * np.sin(2.0 * np.pi * freq * t)).astype(np.float32)
     if channels > 1:
         data = np.column_stack([wave] * channels)
     else:
@@ -123,7 +124,10 @@ class Mp3LoaderTests(unittest.TestCase):
         self.assertEqual(res.duration_samples, src.shape[0], "без ресемплинга длина не меняется")
         self.assertEqual(res.original_sample_rate, 48000)
         self.assertEqual(res.original_channels, 2)
-        np.testing.assert_allclose(res.buffer, src, atol=1e-6)
+        # C3.3: буфер нормализуется по пику к TARGET_PEAK (амплитуда 0.5 -> 0.89)
+        src_peak = float(np.max(np.abs(src)))
+        expected = src * min(Mp3Loader.TARGET_PEAK / src_peak, Mp3Loader.MAX_NORM_GAIN)
+        np.testing.assert_allclose(res.buffer, expected, atol=1e-5)
 
     def test_load_96k_halves_length(self):
         path = _write_wav(os.path.join(self.tmp, "mono_96.wav"), 96000, 1, seconds=0.25)
@@ -161,8 +165,70 @@ class Mp3LoaderTests(unittest.TestCase):
         res = loader.result
         self.assertEqual(res.buffer.shape[1], 2)
         self.assertEqual(res.original_channels, 3)
-        np.testing.assert_allclose(res.buffer[:, 0], left, atol=1e-6)
-        np.testing.assert_allclose(res.buffer[:, 1], right, atol=1e-6)
+        # C3.3: амплитуда 0.25 после нормализации поднята до TARGET_PEAK
+        gain = min(Mp3Loader.TARGET_PEAK / 0.25, Mp3Loader.MAX_NORM_GAIN)
+        np.testing.assert_allclose(res.buffer[:, 0], left * gain, atol=1e-5)
+        np.testing.assert_allclose(res.buffer[:, 1], right * gain, atol=1e-5)
+
+    # --- C3.3: пиковая нормализация ---
+
+    def test_peak_normalization_quiet_signal(self):
+        path = _write_wav(
+            os.path.join(self.tmp, "quiet.wav"), 48000, 2, seconds=0.25, amplitude=0.15
+        )
+        loader = self._load(path)
+        self.assertIs(loader.state, LoadState.READY)
+        peak = float(np.max(np.abs(loader.result.buffer)))
+        self.assertAlmostEqual(
+            peak,
+            Mp3Loader.TARGET_PEAK,
+            delta=0.005,
+            msg="тихий сигнал (peak 0.15) должен нормализоваться до TARGET_PEAK = 0.89",
+        )
+
+    def test_peak_normalization_very_quiet_clamped(self):
+        path = os.path.join(self.tmp, "very_quiet_noise.wav")
+        rng = np.random.default_rng(7)
+        noise = rng.uniform(-1.0, 1.0, size=(4800, 2)).astype(np.float32)
+        noise *= np.float32(0.01 / float(np.max(np.abs(noise))))
+        sf.write(str(path), noise, 48000, subtype="FLOAT")
+        loader = self._load(path)
+        self.assertIs(loader.state, LoadState.READY)
+        peak = float(np.max(np.abs(loader.result.buffer)))
+        expected = 0.01 * Mp3Loader.MAX_NORM_GAIN
+        self.assertAlmostEqual(
+            peak,
+            expected,
+            delta=0.002,
+            msg="сверхтихий шум ограничен MAX_NORM_GAIN = 6.0 (+15.5 дБ)",
+        )
+
+    def test_peak_normalization_silence_and_loud_safe(self):
+        zero_path = os.path.join(self.tmp, "silence.wav")
+        sf.write(
+            str(zero_path),
+            np.zeros((4800, 2), dtype=np.float32),
+            48000,
+            subtype="FLOAT",
+        )
+        loader = self._load(zero_path)
+        self.assertIs(loader.state, LoadState.READY)
+        buf = loader.result.buffer
+        self.assertEqual(float(np.max(np.abs(buf))), 0.0, "тишина не меняется (нет NaN/деления на ноль)")
+        self.assertTrue(np.all(np.isfinite(buf)))
+
+        loud_path = _write_wav(
+            os.path.join(self.tmp, "loud.wav"), 48000, 2, seconds=0.25, amplitude=1.0
+        )
+        loader2 = self._load(loud_path, gen_id=2)
+        self.assertIs(loader2.state, LoadState.READY)
+        peak = float(np.max(np.abs(loader2.result.buffer)))
+        self.assertAlmostEqual(
+            peak,
+            Mp3Loader.TARGET_PEAK,
+            delta=0.005,
+            msg="сигнал громче TARGET_PEAK ослабляется до 0.89",
+        )
 
     # --- Отмена по gen_id ---
 

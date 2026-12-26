@@ -30,6 +30,7 @@ from core.builtin_demos import DEMO_CATALOG, create_builtin_demo_handle
 from core.count_in import clamp_count_in_bars, pulse_glyph
 from core.gp_importer import LazySongHandle, open_gp_file
 from core.models import Exercise, LoopRegion
+from core.peak_envelope import DEFAULT_HOP, tab_onsets_from_segments
 from core.perf_meter import PerfMeter
 from core.sync_map import SyncMap
 from core.synth_engine import SynthEngine
@@ -49,6 +50,8 @@ from ui.widgets.mp3_controls_widget import MP3_FILTER
 from ui.widgets.scroll_track_widget import ScrollTrackWidget
 
 SUPPORTED_FILTER = "Guitar Pro (*.gp3 *.gp4 *.gp5 *.gpx *.gp *.gtp);;All files (*.*)"
+# C3.3: порог совпадения пиков, ниже которого показываем предупреждение
+AUTO_OFFSET_LOW_SCORE = 0.30
 
 STUDIO_QSS = """
 /* ===== Тёплая тёмная база (вдохновлено палисандром и тёплым светом) ===== */
@@ -1100,6 +1103,16 @@ class MainWindow(QMainWindow):
                 sync_txt = f" · sync {self.sync_offset_ms:+d} ms"
         else:
             sync_txt = ""
+        # C3.3: сдвиг привязки MP3 виден в статус-баре (в т.ч. после авто-оценки)
+        mp3_txt = ""
+        if int(getattr(self, "mp3_offset_ms", 0) or 0) != 0:
+            mp3_tpl = self._safe_tr(
+                "sync_auto_offset_result", "Сдвиг MP3: {0:+d} мс", "MP3 offset: {0:+d} ms"
+            )
+            try:
+                mp3_txt = " · " + mp3_tpl.format(int(self.mp3_offset_ms))
+            except Exception:
+                mp3_txt = ""
         mix_fb = ("Партия слышна", "Гид", "Минус")
         met_fb = ("Метро: Все доли", "Метро: 1-я доля", "Метро: Выкл")
         idx_mix = self.track_mix_mode % 3
@@ -1137,7 +1150,7 @@ class MainWindow(QMainWindow):
         if callable(banner_sync):
             banner_sync()
         self.status_info_lbl.setText(
-            f"{mix_txt} · {met_txt}{ci_txt}{lp_txt}{sync_txt}{pitch_txt}{focus_txt}{sync_edit_txt}"
+            f"{mix_txt} · {met_txt}{ci_txt}{lp_txt}{sync_txt}{mp3_txt}{pitch_txt}{focus_txt}{sync_edit_txt}"
         )
 
     # --- Главное меню ⋯ ---
@@ -1464,6 +1477,21 @@ class MainWindow(QMainWindow):
             ),
         )
         a_sync_reset.triggered.connect(lambda _=False: self._on_reset_sync_points())
+        # C3.3: авто-оценка начального сдвига mp3_offset_ms по пикам атак
+        a_auto_offset = mp3_menu.addAction(
+            icon("target", "#10b981", 16),
+            self._safe_tr(
+                "sync_auto_offset", "Авто-оценка сдвига MP3", "Auto-estimate MP3 offset"
+            ),
+        )
+        a_auto_offset.setToolTip(
+            self._safe_tr(
+                "sync_auto_offset_hint",
+                "Найти сдвиг по пикам атак (±300 мс)",
+                "Align by attack peaks (±300 ms)",
+            )
+        )
+        a_auto_offset.triggered.connect(lambda _=False: self._on_auto_align_mp3())
 
         menu.exec(self.btn_audio_menu.mapToGlobal(self.btn_audio_menu.rect().bottomLeft()))
 
@@ -1567,6 +1595,7 @@ class MainWindow(QMainWindow):
             t.mp3_ready.connect(self._on_mp3_ready_ui)
             t.mp3_progress.connect(self._on_mp3_progress_ui)
             t.mp3_error.connect(self._on_mp3_error_ui)
+            t.peaks_ready.connect(self._on_peaks_ready_ui)
         except Exception:
             pass
         # Текущий баланс слайдера переносим на новый микшер
@@ -1630,6 +1659,8 @@ class MainWindow(QMainWindow):
         self._set_sync_edit_mode(False)
         self.minimap.set_sync_map(SyncMap())
         self.minimap.set_durations(self._tab_total_samples(), 0)
+        self.minimap.set_peak_envelopes(None, None, 0)
+        self._update_mix_summary()
 
     def _on_mp3_balance_changed(self, synth_gain: float, mp3_gain: float) -> None:
         if self.transport is None:
@@ -1666,6 +1697,8 @@ class MainWindow(QMainWindow):
             self.pos_lbl.setText(f"Сдвиг MP3: {self.mp3_offset_ms:+d} мс")
         else:
             self.pos_lbl.setText(f"MP3 offset: {self.mp3_offset_ms:+d} ms")
+        self._sync_peaks_to_minimap()
+        self._update_mix_summary()
 
     def _change_mp3_offset(self, delta: int) -> None:
         self._set_mp3_offset(self.mp3_offset_ms + int(delta))
@@ -1722,6 +1755,9 @@ class MainWindow(QMainWindow):
             except Exception:
                 mp3_len = 0
         self.minimap.set_durations(self._tab_total_samples(), mp3_len)
+        sync_peaks = getattr(self, "_sync_peaks_to_minimap", None)
+        if callable(sync_peaks):
+            sync_peaks()
 
     def _on_minimap_sync_map_changed(self, sync_map) -> None:
         """Пользователь подвинул точки на мини-карте — обновляем транспорт."""
@@ -1754,6 +1790,9 @@ class MainWindow(QMainWindow):
         self.minimap.set_sync_editing_enabled(enabled)
         if enabled:
             self._sync_sync_overlay_from_transport()
+            update_tab_env = getattr(self, "_update_tab_peak_envelope", None)
+            if callable(update_tab_env):
+                update_tab_env()
         self._sync_minimap_zoom_controls()
         self._update_mix_summary()
 
@@ -1765,6 +1804,104 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
         self.minimap.set_sync_map(SyncMap())
+        self._update_mix_summary()
+
+    # --- C3.3: пики Tab/MP3 на мини-карте и авто-оценка сдвига MP3 ---
+
+    def _sync_peaks_to_minimap(self) -> None:
+        """C3.3: передаёт огибающие пиков Tab/MP3 и сдвиг MP3 в мини-карту."""
+        minimap = getattr(self, "minimap", None)
+        if minimap is None:
+            return
+        tab_env = None
+        mp3_env = None
+        offset_ms = int(getattr(self, "mp3_offset_ms", 0) or 0)
+        t = self.transport
+        if t is not None:
+            try:
+                tab_env = getattr(t, "tab_peak_envelope", None)
+                mp3_env = getattr(t, "mp3_peak_envelope", None)
+                offset_ms = int(getattr(t, "mp3_offset_ms", offset_ms))
+            except Exception:
+                pass
+        try:
+            minimap.set_peak_envelopes(tab_env, mp3_env, offset_ms)
+        except Exception:
+            pass
+
+    def _update_tab_peak_envelope(self) -> None:
+        """C3.3: огибающая атак активной дорожки -> Transport и мини-карта."""
+        t = self.transport
+        if t is None:
+            return
+        try:
+            total = self._tab_total_samples()
+            env = tab_onsets_from_segments(
+                self.segments, self.sample_starts, total, hop=DEFAULT_HOP
+            )
+            t.set_tab_peak_envelope(env)
+        except Exception:
+            pass
+        self._sync_peaks_to_minimap()
+
+    def _on_peaks_ready_ui(self) -> None:
+        """C3.3: фоновая огибающая MP3 готова — обновляем полосу пиков."""
+        self._sync_peaks_to_minimap()
+
+    def _on_auto_align_mp3(self) -> None:
+        """C3.3: авто-оценка и применение mp3_offset_ms по пикам атак."""
+        t = self.transport
+        if t is None or not getattr(t, "mp3_available", False):
+            self.warn_lbl.setText(
+                self._safe_tr("sync_need_mp3", "Сначала привяжите MP3", "Attach an MP3 first")
+            )
+            self.warn_banner.setVisible(True)
+            return
+        if getattr(t, "mp3_peak_envelope", None) is None:
+            self.warn_lbl.setText(
+                self._safe_tr(
+                    "sync_auto_offset_pending",
+                    "Пики MP3 ещё считаются — повторите через секунду",
+                    "MP3 peaks are still being computed — try again in a second",
+                )
+            )
+            self.warn_banner.setVisible(True)
+            return
+        try:
+            offset = t.auto_align_mp3_offset()
+        except Exception:
+            offset = None
+        if offset is None:
+            self.warn_lbl.setText(
+                self._safe_tr(
+                    "sync_auto_offset_hint",
+                    "Найти сдвиг по пикам атак (±300 мс)",
+                    "Align by attack peaks (±300 ms)",
+                )
+            )
+            self.warn_banner.setVisible(True)
+            return
+        self.mp3_offset_ms = int(offset)
+        score = float(getattr(t, "last_auto_offset_score", 0.0) or 0.0)
+        tpl = self._safe_tr(
+            "sync_auto_offset_result", "Сдвиг MP3: {0:+d} мс", "MP3 offset: {0:+d} ms"
+        )
+        try:
+            self.pos_lbl.setText(tpl.format(int(offset)))
+        except Exception:
+            self.pos_lbl.setText(f"{int(offset):+d} ms")
+        if score < AUTO_OFFSET_LOW_SCORE:
+            self.warn_lbl.setText(
+                self._safe_tr(
+                    "sync_auto_offset_low",
+                    "Слабое совпадение пиков — проверьте сдвиг вручную",
+                    "Weak peak match — verify offset manually",
+                )
+            )
+            self.warn_banner.setVisible(True)
+        else:
+            self.warn_banner.setVisible(False)
+        self._sync_peaks_to_minimap()
         self._update_mix_summary()
 
     # --- C3.1: крупный баннер-подсказка и зум мини-карты ---
@@ -2502,6 +2639,7 @@ class MainWindow(QMainWindow):
         self._refresh_track_b_view()
         self._sync_minimap_loop_visuals()
         self._sync_sync_overlay_from_transport()
+        self._update_tab_peak_envelope()
 
     def _apply_tab_edits(self, song) -> None:
         if not self.current_tab_path:

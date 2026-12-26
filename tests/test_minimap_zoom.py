@@ -25,6 +25,7 @@ from core.sync_map import SyncMap, SyncPoint
 from ui.i18n import STRINGS
 from ui.main_window import MainWindow
 from ui.widgets.minimap_widget import (
+    PEAK_STRIP_H,
     STRIP_H_REF,
     WIDGET_HEIGHT,
     WIDGET_HEIGHT_SYNC,
@@ -103,7 +104,8 @@ class MinimapGeometryTests(MinimapZoomBase):
         strip_h = max(12.0, STRIP_H_REF * (HEIGHT / 96.0))
         self.assertAlmostEqual(self.minimap._strip_bottom, 3.0 + strip_h, places=3)
         self.assertAlmostEqual(self.minimap._body_top, 3.0 + strip_h + 2.0, places=3)
-        self.assertAlmostEqual(self.minimap._body_bottom, HEIGHT - 6.0, places=3)
+        # C3.3: в режиме синхронизации снизу зарезервирована полоса пиков Tab/MP3
+        self.assertAlmostEqual(self.minimap._body_bottom, HEIGHT - 6.0 - PEAK_STRIP_H, places=3)
         self.assertTrue(self.minimap.in_section_strip(QPointF(200.0, 10.0)))
         self.assertFalse(
             self.minimap.in_section_strip(QPointF(200.0, 30.0)),

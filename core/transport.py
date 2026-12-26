@@ -26,6 +26,12 @@ from core.models import LoopRegion, PracticeSession, Song
 from core.mp3_loader import Mp3LoadResult, Mp3Loader
 from core.mp3_mixer import Mp3Mixer
 from core.mp3_resampler import resample_mp3_by_sync_map
+from core.peak_envelope import (
+    PeakEnvelope,
+    compute_peak_envelope,
+    correlation_score,
+    estimate_initial_mp3_offset,
+)
 from core.pitch_shift import clamp_semitones, effective_pitch_for_role, pitch_shift
 from core.sync_map import SyncMap, compute_timeline_sha256
 from core.synth_engine import SynthEngine, render_metronome_click, render_stick_click
@@ -67,6 +73,7 @@ class _TransportSignals(_QtObject):
     mp3_ready = _QtSignal(float)
     mp3_progress = _QtSignal(float)
     mp3_error = _QtSignal(str)
+    peaks_ready = _QtSignal()  # C3.3: огибающая пиков MP3 посчитана в фоне
 
 
 class BuildState(Enum):
@@ -142,6 +149,11 @@ class Transport:
         self._mp3_aligned: bool = False
         self._mp3_sync_gen: int = 0
         self._sync_map = SyncMap()
+        # C3.3: пиковые огибающие Tab/MP3 (мини-карта) и авто-сдвиг mp3_offset_ms
+        self._tab_env: PeakEnvelope | None = None
+        self._mp3_env: PeakEnvelope | None = None
+        self._last_auto_offset_score: float = 0.0
+        self._mp3_peaks_gen: int = 0
         self._tab_mp3_store: TabMp3Store | None = (
             TabMp3Store(storage_dir) if storage_dir else None
         )
@@ -319,6 +331,82 @@ class Transport:
     def mp3_store_warning(self) -> str:
         store = self._tab_mp3_store
         return str(getattr(store, "warning", "") or "") if store is not None else ""
+
+    # --- C3.3: пиковые огибающие Tab/MP3 и авто-оценка сдвига mp3_offset_ms ---
+
+    @property
+    def peaks_ready(self):
+        """Qt-сигнал peaks_ready() — фоновая огибающая пиков MP3 готова."""
+        return self._signals.peaks_ready
+
+    @property
+    def tab_peak_envelope(self) -> PeakEnvelope | None:
+        """C3.3: огибающая атак табулатуры (задаёт UI по сегментам дорожки)."""
+        return self._tab_env
+
+    @property
+    def mp3_peak_envelope(self) -> PeakEnvelope | None:
+        """C3.3: огибающая пиков декодированного MP3 (считается в фоне)."""
+        return self._mp3_env
+
+    @property
+    def last_auto_offset_score(self) -> float:
+        """C3.3: совпадение пиков (0..1) последней авто-оценки сдвига MP3."""
+        return float(self._last_auto_offset_score)
+
+    def set_tab_peak_envelope(self, env) -> None:
+        """C3.3: сохраняет огибающую атак табулатуры (PeakEnvelope или None)."""
+        self._tab_env = env if isinstance(env, PeakEnvelope) else None
+
+    def _start_mp3_peaks_async(self) -> None:
+        """C3.3: фоновая огибающая MP3 (отмена по _mp3_gen, буфер только читается)."""
+        raw = self._mp3_raw_buf
+        if raw is None:
+            self._mp3_env = None
+            return
+        gen = self._mp3_gen
+        sr = self._sample_rate()
+        self._mp3_peaks_gen += 1
+        peaks_gen = self._mp3_peaks_gen
+
+        def _worker():
+            try:
+                env = compute_peak_envelope(
+                    raw,
+                    sample_rate=sr,
+                    is_cancelled=lambda: self._mp3_gen != gen,
+                )
+            except Exception:
+                return
+            with self._mp3_lock:
+                if self._mp3_gen != gen or self._mp3_peaks_gen != peaks_gen:
+                    return
+                self._mp3_env = env
+            try:
+                self._signals.peaks_ready.emit()
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="Mp3Peaks").start()
+
+    def auto_align_mp3_offset(self, max_offset_ms: int = 300) -> int | None:
+        """C3.3: авто-оценка и применение mp3_offset_ms по пикам Tab и MP3.
+
+        Возвращает применённый сдвиг (мс) в пределах ±max_offset_ms или None,
+        если огибающих ещё нет. Совпадение пиков сохраняется в
+        last_auto_offset_score (0..1) для предупреждения о слабой корреляции.
+        """
+        tab_env = self._tab_env
+        with self._mp3_lock:
+            mp3_env = self._mp3_env
+        if tab_env is None or mp3_env is None or tab_env.is_empty or mp3_env.is_empty:
+            return None
+        offset = int(
+            estimate_initial_mp3_offset(tab_env, mp3_env, max_offset_ms=int(max_offset_ms))
+        )
+        self._last_auto_offset_score = float(correlation_score(tab_env, mp3_env, offset))
+        self.set_mp3_offset(offset)
+        return offset
 
     def _get_mp3_store(self) -> TabMp3Store | None:
         """Ленивое создание хранилища привязок (без storage_dir — не пишем на диск)."""
@@ -701,6 +789,8 @@ class Transport:
             self._mp3_gen += 1
             gen = self._mp3_gen
             self._mp3_pending_gen = gen
+            self._mp3_env = None
+            self._mp3_peaks_gen += 1
             self._offsets.mp3_offset_ms = int(offset_ms)
             if restored is not None:
                 self._sync_map = SyncMap.from_dict(restored.sync_map)
@@ -743,6 +833,8 @@ class Transport:
             self._mp3_loop_state = None
             self._mp3_result = None
             self._mp3_binding = None
+            self._mp3_env = None
+            self._mp3_peaks_gen += 1
             self._sync_map = SyncMap()
             src_sha, tl_sha = self._song_keys()
             store = self._get_mp3_store()
@@ -823,6 +915,8 @@ class Transport:
             self._signals.mp3_ready.emit(duration)
         except Exception:
             pass
+        # C3.3: фоновая огибающая пиков MP3 для мини-карты и авто-сдвига
+        self._start_mp3_peaks_async()
         if len(self._sync_map) >= 2:
             self._rebuild_mp3_sync_async()
         elif self._tracks_ready and self.loop is not None and (
@@ -842,6 +936,8 @@ class Transport:
             self._mp3_loop_active = False
             self._mp3_loop_state = None
             self._mp3_result = result
+            self._mp3_env = None
+            self._mp3_peaks_gen += 1
         self._publish_mp3_state()
         self._emit_mp3_error(
             str(getattr(result, "error_message", "") or ""),
@@ -1069,6 +1165,8 @@ class Transport:
         self._mp3_raw_buf = None
         self._mp3_aligned = False
         self._mp3_result = None
+        self._mp3_env = None
+        self._mp3_peaks_gen += 1
         self._mp3_pending_gen = self._mp3_gen
         try:
             # C1: отменяем незавершённое декодирование MP3 (генерация уже выросла)
