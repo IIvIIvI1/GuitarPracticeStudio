@@ -242,6 +242,7 @@ def build_song(raw: RawScore, sample_rate: int) -> Song:
                 program=r_tr.program,
                 channel_hint=r_tr.channel_hint,
                 measures=out_measures,
+                tuning=tuple(int(v) for v in (r_tr.tuning or ())),
             )
         )
 
@@ -875,6 +876,40 @@ def _find_xml_section(root: ET.Element, name: str) -> ET.Element | None:
     return None
 
 
+def _gpif_track_tuning(tr_el: ET.Element | None) -> list[int]:
+    """GPIF: строй трека из <Property name="Tuning"><Pitches>40 45 50 55 59 64</Pitches>.
+
+    В XML струны перечислены от НИЖНЕЙ к ВЕРХНЕЙ (индекс 0 = самая низкая).
+    У GP6 свойство лежит в <Track><Properties>, у GP7 — в <Track><Staves><Staff><Properties>.
+
+    Возвращает список в формате GPS: индекс 0 = 1-я (самая высокая) струна.
+    Пустой список — если строя нет или он нулевой (ударные).
+    """
+    if tr_el is None:
+        return []
+    pitches: list[int] = []
+    for el in tr_el.iter():
+        if not isinstance(el.tag, str) or el.tag.lower() != "property":
+            continue
+        if (el.get("name") or "").strip().lower() != "tuning":
+            continue
+        p_el = _xml_first(el, "Pitches")
+        if p_el is None or not (p_el.text or "").strip():
+            continue
+        vals: list[int] = []
+        for tok in p_el.text.split():
+            try:
+                vals.append(int(float(tok)))
+            except ValueError:
+                pass
+        if vals:
+            pitches = vals
+            break
+    if len(pitches) < 4 or all(v <= 0 for v in pitches):
+        return []
+    return list(reversed(pitches))
+
+
 def _parse_gpx_gp_to_raw(path: str) -> RawScore:
     data_bytes: bytes | None = None
     xml_name = ""
@@ -1109,7 +1144,12 @@ def _parse_gpx_gp_to_raw(path: str) -> RawScore:
         if any(k in low_name for k in ("drum", "бараб", "удар", "perc", "kit")):
             is_perc_xml = True
 
-        role = _detect_instrument_role(t_name, is_perc_xml, 6, 25)
+        # Строй трека из <Tuning> (в файле — от нижней струны к верхней);
+        # пусто/нули (ударные) → стандартный строй, число струн = 6.
+        tuning = _gpif_track_tuning(tr_el) or list(STANDARD_TUNING)
+        num_strings = len(tuning) if len(tuning) >= 4 else len(STANDARD_TUNING)
+
+        role = _detect_instrument_role(t_name, is_perc_xml, num_strings, 25)
         is_perc = (role == "drums") or is_perc_xml
 
         perc_by_id, perc_by_ev, perc_by_el = _parse_percussion_map(root, tr_el)
@@ -1174,11 +1214,14 @@ def _parse_gpx_gp_to_raw(path: str) -> RawScore:
                         st_s = _xml_note_val(n_el, props, "String")
                         fr_s = _xml_note_val(n_el, props, "Fret")
                         try:
-                            st_i = int(float(st_s)) + 1
+                            st_raw = int(float(st_s))
                             fr_i = int(float(fr_s))
                         except (TypeError, ValueError):
                             continue
-                        if not (1 <= st_i <= 7) or not (0 <= fr_i <= 30):
+                        # GPIF: <String> 0-базовый от САМОЙ НИЗКОЙ струны (0 = 6-я у гитары,
+                        # 0 = 4-я у баса). Внутренний формат GPS: 1-базовый от САМОЙ ВЫСОКОЙ.
+                        st_i = num_strings - st_raw
+                        if not (1 <= st_i <= num_strings) or not (0 <= fr_i <= 30):
                             continue
                     else:
                         midi: int | None = None
@@ -1328,6 +1371,7 @@ def _parse_gpx_gp_to_raw(path: str) -> RawScore:
                 program=prog,
                 channel_hint=9 if is_perc else (t_idx if t_idx < 9 else t_idx + 1),
                 is_percussion=is_perc,
+                tuning=tuning,
                 measures_beats=measures_beats,
             )
         )

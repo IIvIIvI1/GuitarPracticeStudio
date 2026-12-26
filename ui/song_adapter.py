@@ -87,7 +87,7 @@ def track_to_view_segments(song: Song, track: Track):
                     fr = 0
                 pos_list.append((st, fr))
             else:
-                if 1 <= n.string <= 6:
+                if 1 <= n.string <= 7:
                     pos_list.append((n.string, n.fret))
                     t_str = _TECH_SHORT.get(n.technique, "")
                     if t_str:

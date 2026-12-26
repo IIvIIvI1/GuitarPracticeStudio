@@ -78,6 +78,7 @@ class ScrollTrackWidget(QWidget):
         self._tail_active = [QColor(c.red(), c.green(), c.blue(), 190) for c in self._qcolors]
         self._tail_played = QColor("#1c1815")
         self._open_names = list(OPEN_NAMES)
+        self._string_rows = 6
 
         # Тёплая тёмная база
         self._c_bg = QColor("#12100e")
@@ -174,15 +175,16 @@ class ScrollTrackWidget(QWidget):
         h = max(220.0, float(self.height()))
         top = self.RULER_H + 28.0
         bot = h - 28.0
-        return top + idx * (bot - top) / 5.0
+        return top + idx * (bot - top) / max(1, self._string_rows - 1)
 
     def set_beats_per_bar(self, beats: float) -> None:
         self.beats_per_bar = max(1.0, float(beats or 4.0))
         self.update()
 
     def set_string_labels(self, labels: list[str]) -> None:
-        if len(labels) == 6:
+        if 4 <= len(labels) <= 7:
             self._open_names = list(labels)
+            self._string_rows = len(labels)
             self.update()
 
     def set_tab_mode(self, enabled: bool) -> None:
@@ -258,7 +260,7 @@ class ScrollTrackWidget(QWidget):
             if not (-60.0 <= x <= w + 60.0):
                 continue
             for st, fr in pos_list:
-                if not (1 <= st <= 6):
+                if not (1 <= st <= self._string_rows):
                     continue
                 y = self._string_y(st - 1)
                 is_drum_note = 27 <= fr <= 87
@@ -411,13 +413,13 @@ class ScrollTrackWidget(QWidget):
             beat += bar_len
             bar_idx += 1
 
-        string_ys = [self._string_y(i) for i in range(6)]
+        string_ys = [self._string_y(i) for i in range(self._string_rows)]
         p.setFont(self._font_string)
-        for i in range(6):
+        for i in range(self._string_rows):
             y = string_ys[i]
             p.setPen(self._pen_str_thin if i < 3 else self._pen_str_thick)
             p.drawLine(QPointF(54.0, y), QPointF(w - 2.0, y))
-            p.setPen(self._qcolors[i])
+            p.setPen(self._qcolors[i % len(self._qcolors)])
             p.drawText(QRectF(8.0, y - 12.0, 42.0, 24.0), Qt.AlignVCenter | Qt.AlignLeft, self._open_names[i])
 
         p.setFont(self._font_tab)
@@ -436,12 +438,13 @@ class ScrollTrackWidget(QWidget):
                 x1t = min(w - 2.0, tail_end)
                 if x1t > x0t:
                     for st, _fr in pos:
-                        if 1 <= st <= 6:
+                        if 1 <= st <= self._string_rows:
                             y = string_ys[st - 1]
+                            ci = (st - 1) % len(self._qcolors)
                             t_col = (
-                                self._tail_active[st - 1]
+                                self._tail_active[ci]
                                 if active
-                                else (self._tail_played if played else self._tail_future[st - 1])
+                                else (self._tail_played if played else self._tail_future[ci])
                             )
                             p.fillRect(QRectF(x0t, y - 4.0, x1t - x0t, 8.0), t_col)
 
@@ -449,7 +452,7 @@ class ScrollTrackWidget(QWidget):
                 continue
 
             for st, fr in pos:
-                if not (1 <= st <= 6):
+                if not (1 <= st <= self._string_rows):
                     continue
                 y = string_ys[st - 1]
                 is_drum_note = 27 <= fr <= 87
@@ -469,7 +472,7 @@ class ScrollTrackWidget(QWidget):
                     p.drawRect(rect)
                     p.setPen(self._c_played_text)
                 else:
-                    p.fillRect(rect, self._qcolors[st - 1])
+                    p.fillRect(rect, self._qcolors[(st - 1) % len(self._qcolors)])
                     p.setPen(self._c_fut_border)
                     p.drawRect(rect)
                     p.setPen(self._c_fut_text)

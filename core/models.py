@@ -68,6 +68,9 @@ class Track:
     volume: float = 1.0
     is_muted: bool = False
     measures: list[Measure] = field(default_factory=list)
+    # Строй трека: индекс 0 = 1-я (самая высокая) струна, значения — MIDI открытых струн.
+    # Пустой кортеж = «строй не задан» (используется стандартный строй по роли инструмента).
+    tuning: tuple[int, ...] = ()
 
 
 @dataclass(slots=True)

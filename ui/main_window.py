@@ -2324,6 +2324,25 @@ class MainWindow(QMainWindow):
 
     # --- Обновление дорожек ---
 
+    def _string_labels_for(self, track) -> list[str]:
+        """Подписи струн дорожки: ударные — раскладка барабанов, остальные —
+        реальный строй из track.tuning (пусто/меньше 4 струн → стандартный E-A-D-G-B-E)."""
+        if getattr(track, "instrument_role", "") == "drums":
+            return ["1 BD", "2 SD", "3 HH", "4 OH", "5 T1", "6 T2"]
+        pc = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+        tuning: list[int] = []
+        for v in (getattr(track, "tuning", ()) or ()):
+            try:
+                iv = int(v)
+            except (TypeError, ValueError):
+                continue
+            if 12 <= iv <= 96:
+                tuning.append(iv)
+        if len(tuning) < 4:
+            tuning = [64, 59, 55, 50, 45, 40]
+        tuning = tuning[:7]
+        return [f"{i + 1} {pc[midi % 12]}" for i, midi in enumerate(tuning)]
+
     def _refresh_track_view(self) -> None:
         if self.song_handle is None:
             return
@@ -2343,10 +2362,9 @@ class MainWindow(QMainWindow):
             sections_to_minimap(song, tr_obj, self.segments, self.sample_starts),
             lang=self.lang,
         )
-        if tr_obj.instrument_role == "drums":
-            self.scrolltrack.set_string_labels(["1 BD", "2 SD", "3 HH", "4 OH", "5 T1", "6 T2"])
-        else:
-            self.scrolltrack.set_string_labels(["1 E", "2 B", "3 G", "4 D", "5 A", "6 E"])
+        self.scrolltrack.set_string_labels(self._string_labels_for(tr_obj))
+        if hasattr(self, "fretboard"):
+            self.fretboard.set_tuning(tr_obj.tuning)
         self.scrolltrack.set_window([
             (self.beat_offsets[i], s["pos"], s["duration"], s.get("tech", {}))
             for i, s in enumerate(self.segments)
@@ -2524,10 +2542,7 @@ class MainWindow(QMainWindow):
         self.segments_b, self.beat_offsets_b, self.sample_starts_b = track_to_view_segments(song, tr_b)
         self.current_seg_b_idx = 0
 
-        if tr_b.instrument_role == "drums":
-            self.scrolltrack_b.set_string_labels(["1 BD", "2 SD", "3 HH", "4 OH", "5 T1", "6 T2"])
-        else:
-            self.scrolltrack_b.set_string_labels(["1 E", "2 B", "3 G", "4 D", "5 A", "6 E"])
+        self.scrolltrack_b.set_string_labels(self._string_labels_for(tr_b))
 
         self.scrolltrack_b.set_window([
             (self.beat_offsets_b[i], s["pos"], s["duration"], s.get("tech", {}))

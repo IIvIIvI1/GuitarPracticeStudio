@@ -16,7 +16,11 @@ def note_to_midi(track: Track, note: Note) -> int:
             return fr
         return DRUM_STRING_MAP.get(int(note.string), 36)
     s_idx = max(0, int(note.string) - 1)
-    if track.instrument_role == "bass":
+    tuning = tuple(getattr(track, "tuning", ()) or ())
+    if tuning and 0 <= s_idx < len(tuning) and int(tuning[s_idx]) > 0:
+        # Реальный строй трека из файла (дроп-D, бас C-G-D-A-E-B, 7-струнка …)
+        base = int(tuning[s_idx])
+    elif track.instrument_role == "bass":
         base = BASS_OPEN_MIDI[min(s_idx, len(BASS_OPEN_MIDI) - 1)]
     else:
         base = GUITAR_OPEN_MIDI[min(s_idx, len(GUITAR_OPEN_MIDI) - 1)]

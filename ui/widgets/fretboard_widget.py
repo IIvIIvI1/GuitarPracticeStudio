@@ -38,6 +38,12 @@ class FretboardWidget(QWidget):
         self.setFixedHeight(130)
         self.setCursor(Qt.PointingHandCursor)
 
+        # Строй трека: по умолчанию стандартный гитарный E-A-D-G-B-E (6 струн).
+        # Реальный строй/число струн выставляет set_tuning() (бас 4/5, 7-струнка …).
+        self.STRINGS = 6
+        self._open_midi = [STD_OPEN_MIDI[i] for i in range(1, 7)]
+        self._open_labels = list(OPEN_LABELS)
+
         self.top_pad = 26.0
         self.bot_pad = 16.0
         self.left_pad = 48.0
@@ -73,6 +79,39 @@ class FretboardWidget(QWidget):
 
         # Своего таймера у виджета нет: кадры приходят от MainWindow._ui_timer (60 Гц)
         self._build_caches()
+
+    def set_tuning(self, tuning=None, labels=None) -> None:
+        """Строй трека: список MIDI открытых струн от 1-й (верхней) к нижней.
+
+        Поддерживает 4/5/6/7 струн. Пустой или некорректный список → стандартный
+        гитарный строй E-A-D-G-B-E (6 струн). Подписи струн строятся из MIDI,
+        если готовый список labels не передан.
+        """
+        vals: list[int] = []
+        for v in (tuning or ()):
+            try:
+                iv = int(v)
+            except (TypeError, ValueError):
+                continue
+            if 12 <= iv <= 96:
+                vals.append(iv)
+        if not vals:
+            vals = [STD_OPEN_MIDI[i] for i in range(1, 7)]
+        vals = vals[:7]
+
+        new_labels: list[str] = []
+        for i, midi in enumerate(vals):
+            if labels is not None and i < len(labels):
+                new_labels.append(str(labels[i]))
+            else:
+                new_labels.append(f"{i + 1} {NOTE_NAMES[midi % 12]}")
+
+        if len(vals) == self.STRINGS and vals == self._open_midi and new_labels == self._open_labels:
+            return
+        self._open_midi = vals
+        self._open_labels = new_labels
+        self.STRINGS = len(vals)
+        self.reset_view()
 
     def reset_view(self):
         self._cur_pts = []
@@ -205,7 +244,7 @@ class FretboardWidget(QWidget):
         mid_x = float(self.width()) * 0.5 if x is None else x
         yt, yb = self._neck_bounds(mid_x)
         span = max(12.0, yb - yt)
-        return yt + (s - 1) * span / (self.STRINGS - 1)
+        return yt + (s - 1) * span / max(1, self.STRINGS - 1)
 
     def _fret_x(self, f):
         w = max(120.0, float(self.width()))
@@ -215,8 +254,9 @@ class FretboardWidget(QWidget):
         return self.left_pad + scale * ((1.0 - 2 ** (-f / 12.0)) - (1.0 - 2 ** (-a / 12.0)))
 
     def _note_label(self, st, fr):
-        midi = STD_OPEN_MIDI.get(st, 64) + fr
-        return NOTE_NAMES[midi % 12]
+        idx = int(st) - 1
+        base = self._open_midi[idx] if 0 <= idx < len(self._open_midi) else 64
+        return NOTE_NAMES[(base + int(fr)) % 12]
 
     def _suggest_finger(self, fr, min_active_fret):
         if fr <= 0:
@@ -333,7 +373,7 @@ class FretboardWidget(QWidget):
         if self._flash_pt is not None:
             pts.append(self._flash_pt)
         for st, fr in pts:
-            if not (1 <= st <= 6):
+            if not (1 <= st <= self.STRINGS):
                 continue
             if fr > 0:
                 if fr - 1 < self.view_pos or fr > self.view_pos + self.VISIBLE_FRETS:
@@ -374,7 +414,7 @@ class FretboardWidget(QWidget):
 
         # Afterglow (B5.2): ноты, которые только что звучали и сменились, гаснут 170 мс
         new_set = set(cur)
-        faded = [(st, fr) for st, fr in self._cur_pts if (st, fr) not in new_set and 1 <= st <= 6]
+        faded = [(st, fr) for st, fr in self._cur_pts if (st, fr) not in new_set and 1 <= st <= self.STRINGS]
         if faded:
             self._afterglow = faded[: self.STRINGS]
             self._afterglow_t0 = now
@@ -498,7 +538,7 @@ class FretboardWidget(QWidget):
             # Подсветка активной струны (B5.2): мягкое свечение под нитью, без градиентов
             step = glow_steps[s - 1]
             if step >= 0:
-                glow_col = self._string_glow_cols[s - 1][step]
+                glow_col = self._string_glow_cols[(s - 1) % len(self._string_glow_cols)][step]
                 for extra in (6.0, 3.0):
                     self._glow_pen.setColor(glow_col)
                     self._glow_pen.setWidthF(lw + extra)
@@ -513,8 +553,8 @@ class FretboardWidget(QWidget):
             p.setPen(self._string_pen)
             p.drawLine(QPointF(x0, y0_s), QPointF(x1, y1_s))
 
-            p.setPen(self._qcols[s - 1])
-            p.drawText(QRectF(6, y0_s - 9, 36, 18), Qt.AlignVCenter | Qt.AlignLeft, OPEN_LABELS[s - 1])
+            p.setPen(self._qcols[(s - 1) % len(self._qcols)])
+            p.drawText(QRectF(6, y0_s - 9, 36, 18), Qt.AlignVCenter | Qt.AlignLeft, self._open_labels[s - 1])
 
         # Верхняя информационная строка: Аккорд + Ноты
         cur_txt = self._chord_name if self._chord_name else "—"
@@ -553,7 +593,7 @@ class FretboardWidget(QWidget):
         # Фоновый контур всего блока гаммы / пентатоники (если включено упражнение)
         active_set = {(st, fr) for st, fr in self._cur_pts}
         for st, fr, is_root in self._scale_box:
-            if not (1 <= st <= 6) or (st, fr) in active_set:
+            if not (1 <= st <= self.STRINGS) or (st, fr) in active_set:
                 continue
             if fr > 0:
                 if fr - 1 < self.view_pos or fr > self.view_pos + self.VISIBLE_FRETS:
@@ -565,8 +605,8 @@ class FretboardWidget(QWidget):
                 mx = self._fret_x(0) + 8.0
             my = self._string_y(st, mx)
             r_box = 8.5
-            p.setPen(self._pen_scale_root if is_root else self._scale_pens[st - 1])
-            p.setBrush(self._scale_fills[st - 1])
+            p.setPen(self._pen_scale_root if is_root else self._scale_pens[(st - 1) % len(self._scale_pens)])
+            p.setBrush(self._scale_fills[(st - 1) % len(self._scale_fills)])
             p.drawEllipse(QPointF(mx, my), r_box, r_box)
             p.setFont(self._font_small)
             p.setPen(self._c_amber if is_root else self._c_fret_txt)
@@ -574,7 +614,7 @@ class FretboardWidget(QWidget):
 
         # Следующие позиции (Preview)
         for st, fr in self._prev_pts:
-            if not (1 <= st <= 6):
+            if not (1 <= st <= self.STRINGS):
                 continue
             if fr > 0:
                 if fr - 1 < self.view_pos or fr > self.view_pos + self.VISIBLE_FRETS:
@@ -586,7 +626,7 @@ class FretboardWidget(QWidget):
                 mx = self._fret_x(0) + 8.0
             my = self._string_y(st, mx)
             r = 7.5 * self.marker_scale
-            p.setPen(self._preview_pens[st - 1])
+            p.setPen(self._preview_pens[(st - 1) % len(self._preview_pens)])
             p.setBrush(self._c_preview_fill)
             p.drawEllipse(QPointF(mx, my), r, r)
             p.setFont(self._font_small)
@@ -598,7 +638,7 @@ class FretboardWidget(QWidget):
         min_fr = min(active_frets) if active_frets else 1
 
         for st, fr in self._cur_pts:
-            if not (1 <= st <= 6):
+            if not (1 <= st <= self.STRINGS):
                 continue
             if fr > 0:
                 if fr - 1 < self.view_pos or fr > self.view_pos + self.VISIBLE_FRETS:
@@ -610,10 +650,14 @@ class FretboardWidget(QWidget):
                 mx = self._fret_x(0) + 8.0
 
             my = self._string_y(st, mx)
-            str_gap = abs(self._string_y(2, mx) - self._string_y(1, mx))
+            str_gap = (
+                abs(self._string_y(2, mx) - self._string_y(1, mx))
+                if self.STRINGS > 1
+                else 24.0
+            )
             adaptive_r = min(self.RADIUS, max(8.0, str_gap * 0.45))
             r = (adaptive_r if fr > 0 else min(8.5, adaptive_r)) * self.marker_scale
-            base_col = self._qcols[st - 1]
+            base_col = self._qcols[(st - 1) % len(self._qcols)]
             tech = self._cur_tech.get(f"{st}:{fr}", "")
 
             # Мягкий радиальный ореол: кэшированный градиент (локальный радиус 1.0)
@@ -621,7 +665,7 @@ class FretboardWidget(QWidget):
             p.translate(mx, my)
             p.scale(r * 1.85, r * 1.85)
             p.setPen(Qt.NoPen)
-            p.setBrush(self._halo_brushes[st - 1])
+            p.setBrush(self._halo_brushes[(st - 1) % len(self._halo_brushes)])
             p.drawEllipse(QPointF(0.0, 0.0), 1.0, 1.0)
             p.restore()
 
@@ -649,7 +693,7 @@ class FretboardWidget(QWidget):
                 ag_step = min(self.AFTERGLOW_STEPS - 1, int(ag_prog * self.AFTERGLOW_STEPS))
                 p.setBrush(Qt.NoBrush)
                 for st, fr in self._afterglow:
-                    if not (1 <= st <= 6):
+                    if not (1 <= st <= self.STRINGS):
                         continue
                     if fr > 0:
                         if fr - 1 < self.view_pos or fr > self.view_pos + self.VISIBLE_FRETS:
@@ -661,7 +705,7 @@ class FretboardWidget(QWidget):
                         mx = self._fret_x(0) + 8.0
                     my = self._string_y(st, mx)
                     r_ag = self.RADIUS * (1.0 + 0.35 * ag_prog)
-                    self._ag_pen.setColor(self._afterglow_cols[st - 1][ag_step])
+                    self._ag_pen.setColor(self._afterglow_cols[(st - 1) % len(self._afterglow_cols)][ag_step])
                     p.setPen(self._ag_pen)
                     p.drawEllipse(QPointF(mx, my), r_ag, r_ag)
 
