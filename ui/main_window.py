@@ -42,6 +42,7 @@ from ui.song_adapter import sample_to_segment_and_beat, sections_to_minimap, tra
 from ui.widgets.fretboard_widget import FretboardWidget
 from ui.widgets.minimap_widget import MinimapWidget
 from ui.widgets.mixer_widget import MixerWidget
+from ui.widgets.mp3_controls_widget import MP3_FILTER
 from ui.widgets.scroll_track_widget import ScrollTrackWidget
 
 SUPPORTED_FILTER = "Guitar Pro (*.gp3 *.gp4 *.gp5 *.gpx *.gp *.gtp);;All files (*.*)"
@@ -364,6 +365,8 @@ class MainWindow(QMainWindow):
         self._last_listen_play_pass: int = -1
         self.lang = load_lang(self.storage.storage_dir)
         self.sync_offset_ms: int = int(self.storage.load_sync_offset_ms())
+        # C1: сдвиг привязки MP3/WAV (живёт в Mp3Binding → storage/tab_mp3.json)
+        self.mp3_offset_ms: int = 0
 
         ensure_icon_files()
 
@@ -756,6 +759,10 @@ class MainWindow(QMainWindow):
         self.mixer_panel = MixerWidget()
         self.mixer_panel.setVisible(False)
         self.mixer_panel.channelChanged.connect(self._on_mixer_channel_changed)
+        # C1: привязка MP3/WAV и баланс «Синтезатор ↔ Оригинал»
+        self.mixer_panel.mp3_panel.mp3_load_requested.connect(self._on_mp3_load_requested)
+        self.mixer_panel.mp3_panel.mp3_remove_requested.connect(self._on_mp3_remove_requested)
+        self.mixer_panel.mp3_panel.balance_changed.connect(self._on_mp3_balance_changed)
         main_lay.addWidget(self.mixer_panel)
 
         # ===== Нижний транспортный док (3 карточки) =====
@@ -990,6 +997,7 @@ class MainWindow(QMainWindow):
         self.pos_lbl.setText(self._safe_tr("ready_hint", "Готово", "Ready"))
         self._refresh_resume_button()
         self.minimap.set_language(self.lang)
+        self.mixer_panel.mp3_panel.set_language(self.lang)
         self._sync_minimap_loop_visuals()
         self._update_mix_summary()
         self._update_speed_label()
@@ -1308,6 +1316,49 @@ class MainWindow(QMainWindow):
         wa_sync.setDefaultWidget(s_box)
         menu.addAction(wa_sync)
 
+        # C1: привязка MP3/WAV — привязать / отвязать / сдвиг ±10 мс
+        mp3_menu = menu.addMenu(
+            icon("music", "#f5eee6", 16),
+            self._safe_tr("mp3_menu_title", "MP3 / оригинал", "MP3 / original"),
+        )
+        a_attach = mp3_menu.addAction(
+            icon("upload", "#f5eee6", 16),
+            self._safe_tr("mp3_menu_attach", "Привязать MP3…", "Attach MP3…"),
+        )
+        a_attach.triggered.connect(self._on_mp3_attach_dialog)
+        a_detach = mp3_menu.addAction(
+            icon("trash", "#fca5a5", 16),
+            self._safe_tr("mp3_menu_detach", "Отвязать MP3", "Detach MP3"),
+        )
+        a_detach.triggered.connect(self._on_mp3_detach)
+        mp3_menu.addSeparator()
+
+        wa_mp3 = QWidgetAction(mp3_menu)
+        m_box = QWidget()
+        mbl = QHBoxLayout(m_box)
+        mbl.setContentsMargins(14, 4, 14, 4)
+        mbl.setSpacing(6)
+        lbl_mp3 = QLabel()
+        mbl.addWidget(lbl_mp3)
+
+        def _refresh_mp3_label() -> None:
+            base = self._safe_tr("mp3_offset_lbl", "Сдвиг MP3", "MP3 offset")
+            if L == "ru":
+                lbl_mp3.setText(f"{base}: {self.mp3_offset_ms:+d} мс")
+            else:
+                lbl_mp3.setText(f"{base}: {self.mp3_offset_ms:+d} ms")
+
+        _refresh_mp3_label()
+        for delta, text in ((-10, "-10"), (10, "+10")):
+            b = QPushButton(text)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.clicked.connect(
+                lambda _=False, d=delta: (self._change_mp3_offset(d), _refresh_mp3_label())
+            )
+            mbl.addWidget(b)
+        wa_mp3.setDefaultWidget(m_box)
+        mp3_menu.addAction(wa_mp3)
+
         menu.exec(self.btn_audio_menu.mapToGlobal(self.btn_audio_menu.rect().bottomLeft()))
 
     # --- B5.4: отсчёт (Count-in) и умный разгон петли ---
@@ -1388,6 +1439,115 @@ class MainWindow(QMainWindow):
 
     def _change_sync_offset(self, delta: int) -> None:
         self._set_sync_offset(self.sync_offset_ms + int(delta))
+
+    # --- C1: привязка MP3/WAV и баланс громкости ---
+
+    def _wire_transport_mp3(self) -> None:
+        """Подключает сигналы MP3 нового Transport и синхронизирует панель/баланс."""
+        panel = self.mixer_panel.mp3_panel
+        panel.set_no_mp3()
+        t = self.transport
+        if t is None:
+            return
+        try:
+            t.mp3_ready.connect(self._on_mp3_ready_ui)
+            t.mp3_progress.connect(self._on_mp3_progress_ui)
+            t.mp3_error.connect(self._on_mp3_error_ui)
+        except Exception:
+            pass
+        # Текущий баланс слайдера переносим на новый микшер
+        try:
+            synth_gain, mp3_gain = panel.balance()
+            t.mp3_mixer.set_synth_gain(synth_gain)
+            t.mp3_mixer.set_mp3_gain(mp3_gain)
+        except Exception:
+            pass
+        # C1: предупреждение хранилища привязок (read_only / версия новее целевой)
+        if getattr(t, "mp3_store_read_only", False):
+            self.warn_lbl.setText(
+                self._safe_tr(
+                    "mp3_store_ro_warn",
+                    "Файл привязок MP3 создан более новой версией приложения — привязки не сохраняются.",
+                    "The MP3 bindings file was created by a newer app version — bindings will not be saved.",
+                )
+            )
+            self.warn_banner.setVisible(True)
+        elif getattr(t, "mp3_store_warning", ""):
+            self.warn_lbl.setText(str(t.mp3_store_warning))
+            self.warn_banner.setVisible(True)
+
+    def _on_mp3_load_requested(self, path: str) -> None:
+        if self.transport is None or not path:
+            return
+        self.mixer_panel.mp3_panel.set_loading(0.0)
+        try:
+            ok = bool(self.transport.attach_mp3(path, self.mp3_offset_ms))
+        except Exception:
+            ok = False
+        if not ok:
+            self.mixer_panel.mp3_panel.set_error("")
+
+    def _on_mp3_remove_requested(self) -> None:
+        self._on_mp3_detach()
+
+    def _on_mp3_attach_dialog(self) -> None:
+        if self.transport is None:
+            return
+        start_dir = os.path.dirname(self.current_tab_path) if self.current_tab_path else ""
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            self._safe_tr("mp3_menu_attach", "Привязать MP3…", "Attach MP3…"),
+            start_dir,
+            MP3_FILTER,
+        )
+        if path:
+            self._on_mp3_load_requested(path)
+
+    def _on_mp3_detach(self) -> None:
+        if self.transport is not None:
+            try:
+                self.transport.detach_mp3()
+            except Exception:
+                pass
+        self.mixer_panel.mp3_panel.set_no_mp3()
+
+    def _on_mp3_balance_changed(self, synth_gain: float, mp3_gain: float) -> None:
+        if self.transport is None:
+            return
+        try:
+            self.transport.mp3_mixer.set_synth_gain(synth_gain)
+            self.transport.mp3_mixer.set_mp3_gain(mp3_gain)
+        except Exception:
+            pass
+
+    def _on_mp3_progress_ui(self, fraction: float) -> None:
+        self.mixer_panel.mp3_panel.set_loading(fraction)
+
+    def _on_mp3_ready_ui(self, duration_sec: float) -> None:
+        self.mixer_panel.mp3_panel.set_ready(duration_sec)
+        if self.transport is not None:
+            try:
+                self.mp3_offset_ms = int(self.transport.mp3_offset_ms)
+            except Exception:
+                pass
+
+    def _on_mp3_error_ui(self, payload: str) -> None:
+        self.mixer_panel.mp3_panel.set_error(payload)
+
+    def _set_mp3_offset(self, ms: int) -> None:
+        self.mp3_offset_ms = int(ms)
+        if self.transport is not None:
+            try:
+                self.transport.set_mp3_offset(self.mp3_offset_ms)
+            except Exception:
+                pass
+        if self.lang == "ru":
+            self.pos_lbl.setText(f"Сдвиг MP3: {self.mp3_offset_ms:+d} мс")
+        else:
+            self.pos_lbl.setText(f"MP3 offset: {self.mp3_offset_ms:+d} ms")
+
+    def _change_mp3_offset(self, delta: int) -> None:
+        self._set_mp3_offset(self.mp3_offset_ms + int(delta))
 
     # --- Упражнения ---
 
@@ -1514,6 +1674,13 @@ class MainWindow(QMainWindow):
             # Останавливаем и закрываем аудиопоток: старый Transport не должен публиковать
             # буферы старой песни в общий AudioOut после загрузки новой.
             self._stop_playback()
+            # C1: освобождаем буферы (синтезатор + MP3) и mp3-поток ДО загрузки новой
+            # песни — иначе пик RAM складывается из двух песен сразу.
+            try:
+                self.transport.release_buffers()
+                self.transport.shutdown()
+            except Exception:
+                pass
         try:
             self.song_handle = open_gp_file(path, sample_rate=self.audio_out.sample_rate)
             self.current_tab_path = path
@@ -1523,7 +1690,12 @@ class MainWindow(QMainWindow):
             self._step_mode_active = False
             self._pitch_hint_shown = False
             self.transport = Transport(
-                self.song_handle, self.audio_out, self.synth, song_ref=os.path.basename(path)
+                self.song_handle,
+                self.audio_out,
+                self.synth,
+                song_ref=os.path.basename(path),
+                storage_dir=self.storage.storage_dir,
+                source_sha256=self._current_tab_sha256,
             )
             self.transport.set_sync_offset_ms(self.sync_offset_ms)
             song = self.song_handle.get_song()
@@ -1533,6 +1705,7 @@ class MainWindow(QMainWindow):
                 self.warn_banner.setVisible(True)
             else:
                 self.warn_banner.setVisible(False)
+            self._wire_transport_mp3()
             self.mixer_panel.set_tracks(song.tracks)
             self.active_track_idx = keep_exercise.track_index if keep_exercise else 0
             self.current_seg_idx = 0
@@ -1855,6 +2028,12 @@ class MainWindow(QMainWindow):
     def _load_builtin_demo(self, demo_id: str) -> None:
         if self.transport is not None:
             self._stop_playback()
+            # C1: освобождаем буферы (синтезатор + MP3) до загрузки новой песни
+            try:
+                self.transport.release_buffers()
+                self.transport.shutdown()
+            except Exception:
+                pass
         self.song_handle = create_builtin_demo_handle(demo_id, sample_rate=self.audio_out.sample_rate)
         self.current_tab_path = ""
         self._current_tab_sha256 = ""
@@ -1863,10 +2042,16 @@ class MainWindow(QMainWindow):
         self._step_mode_active = False
         self._pitch_hint_shown = False
         self.transport = Transport(
-            self.song_handle, self.audio_out, self.synth, song_ref=f"demo_{demo_id}"
+            self.song_handle,
+            self.audio_out,
+            self.synth,
+            song_ref=f"demo_{demo_id}",
+            storage_dir=self.storage.storage_dir,
+            source_sha256="",
         )
         self.transport.set_sync_offset_ms(self.sync_offset_ms)
         song = self.song_handle.get_song()
+        self._wire_transport_mp3()
         self.mixer_panel.set_tracks(song.tracks)
         self.active_track_idx = 0
         self.current_seg_idx = 0

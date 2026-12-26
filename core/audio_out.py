@@ -62,6 +62,11 @@ class AudioOut:
         self._metro_buf: np.ndarray = np.zeros((0, 2), dtype=np.float32)
         self.metro_gain: float = 0.70
 
+        # C1: MP3-микшер и аффинный снимок позиции MP3. Владелец обоих — Transport,
+        # AudioOut только читает (см. set_mp3_state / set_mp3_mixer).
+        self._mp3_mixer = None
+        self._mp3_state: tuple | None = None
+
         self._is_loop: bool = False
         self._preroll_each_loop: bool = False
         self._speed_factor: float = 1.0
@@ -99,6 +104,29 @@ class AudioOut:
     def set_track_gains(self, gains: list[float]) -> None:
         """Мгновенно обновляет громкости всех дорожек без пересборки буферов."""
         self._track_gains = [float(g) for g in gains]
+
+    # --- C1: MP3 (владелец буфера и микшера — Transport) ---
+
+    def set_mp3_mixer(self, mixer) -> None:
+        """Подключает Mp3Mixer (один экземпляр на транспорт, громкости — его)."""
+        self._mp3_mixer = mixer
+
+    def set_mp3_state(self, state) -> None:
+        """Атомарная публикация аффинного снимка MP3: (buffer, slope, intercept) | None.
+
+        КОНТРАКТ (C1): снимок рассчитан на буфер MP3, УЖЕ выровненный по сетке
+        табулатуры (в C2 это обеспечит core/mp3_resampler.py). Поэтому позиция
+        MP3 в аудио-колбэке считается линейно:
+            mp3_pos = intercept + orig_pos * slope
+        SyncMap и любые тяжёлые вычисления в аудио-потоке НЕ выполняются.
+        Присваивание одной ссылки атомарно; прежний буфер остаётся живым до
+        конца текущего колбэка (нет data race при hot-swap).
+        """
+        self._mp3_state = state
+
+    def get_prepared_geometry(self) -> tuple[int, int, bool]:
+        """Геометрия подготовленного буфера: (orig_start, orig_span, is_loop)."""
+        return int(self._orig_start_sample), int(self._orig_span_samples), bool(self._is_loop)
 
     def set_prepared_audio(
         self,
@@ -177,6 +205,11 @@ class AudioOut:
         if status.output_underflow:
             self.underrun_count += 1
 
+        # C1: локальные снимки MP3-состояния (атрибуты присваиваются атомарно;
+        # прежний буфер живёт до конца колбэка — data race при hot-swap нет).
+        mp3_mixer = self._mp3_mixer
+        mp3_state = self._mp3_state
+
         # ИНВАРИАНТ: звук идёт ТОЛЬКО когда транспорт запущен (start() -> is_running=True).
         # Пока транспорт остановлен, живой поток обязан писать тишину, даже если seek
         # или пересборка буфера передвинули курсоры.
@@ -230,6 +263,22 @@ class AudioOut:
                 s0 = self.play_cursor
                 s1 = s0 + take
                 self._mix_slice(outdata[filled : filled + take], s0, s1)
+
+                # C1: подмешиваем MP3 по аффинному снимку (3 арифметические операции
+                # на блок, без аллокаций и без SyncMap). КОНТРАКТ: буфер MP3 уже
+                # выровнен по сетке табулатуры (в C2 это обеспечит mp3_resampler.py).
+                # Во время preroll (ветка выше) MP3 молчит — сюда не попадаем.
+                if mp3_state is not None and mp3_mixer is not None:
+                    mp3_buf, mp3_slope, mp3_intercept = mp3_state
+                    orig_at = self._orig_start_sample + int(
+                        (s0 * self._orig_span_samples) / float(buf_len)
+                    )
+                    mp3_pos = int(mp3_intercept + orig_at * mp3_slope)
+                    if mp3_pos < 0:
+                        mp3_pos = 0
+                    mp3_mixer.mix_into(
+                        outdata[filled : filled + take], None, -1, mp3_buf, mp3_pos, False
+                    )
 
                 self.play_cursor = s1
                 filled += take

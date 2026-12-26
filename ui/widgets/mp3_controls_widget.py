@@ -1,0 +1,213 @@
+"""C1: контролы привязки MP3/WAV и баланса «Синтезатор ↔ Оригинал».
+
+Все подписи и статусы берутся только из ui/i18n.py (ключи mp3_*) через tr();
+цвета — из палитры STUDIO_QSS (#f5eee6 текст, #fca5a5 ошибка, #10b981 акцент).
+Виджет не знает про Transport: он эмитит сигналы, а MainWindow связывает их
+с Transport.attach_mp3 / detach_mp3 / Mp3Mixer.set_*_gain.
+"""
+
+from __future__ import annotations
+
+from PySide6.QtCore import Qt, Signal
+from PySide6.QtWidgets import (
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QProgressBar,
+    QPushButton,
+    QSlider,
+    QVBoxLayout,
+    QWidget,
+)
+
+from ui.i18n import tr
+from ui.icons import icon
+
+MP3_FILTER = "Аудио (*.mp3 *.wav *.flac *.ogg);;All files (*.*)"
+DEFAULT_GAIN = 0.85
+
+# Запасные тексты (если ключ i18n отсутствует) — только ru/en, без raw-ключей в UI.
+_STATUS_FALLBACK = {
+    "mp3_no_mp3": ("MP3 не привязан", "No MP3 attached"),
+    "mp3_loading": ("Загрузка MP3…", "Loading MP3…"),
+    "mp3_ready": ("MP3 готов", "MP3 ready"),
+    "mp3_error": ("Ошибка MP3", "MP3 error"),
+    "mp3_err_not_found": ("Файл MP3 не найден", "MP3 file not found"),
+    "mp3_err_too_long": ("Файл длиннее 15 минут", "File is longer than 15 minutes"),
+    "mp3_err_too_big": ("Файл слишком большой для памяти", "File is too large for memory"),
+    "mp3_err_format": ("Формат не поддерживается", "Unsupported format"),
+}
+
+
+def _fmt_duration(seconds: float) -> str:
+    try:
+        total = max(0, int(round(float(seconds))))
+    except (TypeError, ValueError):
+        total = 0
+    return "{0}:{1:02d}".format(total // 60, total % 60)
+
+
+class Mp3ControlsWidget(QWidget):
+    """Строка «загрузить / статус / убрать» + прогресс + слайдер баланса."""
+
+    mp3_load_requested = Signal(str)
+    mp3_remove_requested = Signal()
+    balance_changed = Signal(float, float)
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self._lang = "ru"
+        self._status_key = "mp3_no_mp3"
+        self._status_extra = ""
+        self._error = False
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(3)
+
+        row1 = QHBoxLayout()
+        row1.setSpacing(6)
+        self.btn_load = QPushButton()
+        self.btn_load.setFocusPolicy(Qt.NoFocus)
+        self.btn_load.setIcon(icon("upload", "#f5eee6", 14))
+        self.btn_load.clicked.connect(self._on_pick_file)
+        row1.addWidget(self.btn_load)
+
+        self.lbl_status = QLabel("")
+        self.lbl_status.setProperty("class", "Muted")
+        self.lbl_status.setMinimumWidth(96)
+        row1.addWidget(self.lbl_status, 1)
+
+        self.btn_remove = QPushButton()
+        self.btn_remove.setFocusPolicy(Qt.NoFocus)
+        self.btn_remove.setIcon(icon("trash", "#fca5a5", 14))
+        self.btn_remove.clicked.connect(lambda _=False: self.mp3_remove_requested.emit())
+        row1.addWidget(self.btn_remove)
+        root.addLayout(row1)
+
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 100)
+        self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(4)
+        self.progress.setVisible(False)
+        root.addWidget(self.progress)
+
+        row2 = QHBoxLayout()
+        row2.setSpacing(6)
+        self.lbl_synth = QLabel()
+        self.lbl_synth.setProperty("class", "Muted")
+        row2.addWidget(self.lbl_synth)
+
+        self.balance_slider = QSlider(Qt.Horizontal)
+        self.balance_slider.setRange(0, 100)
+        self.balance_slider.setValue(50)
+        self.balance_slider.setFocusPolicy(Qt.NoFocus)
+        self.balance_slider.valueChanged.connect(self._on_slider_changed)
+        row2.addWidget(self.balance_slider, 1)
+
+        self.lbl_mp3 = QLabel()
+        self.lbl_mp3.setProperty("class", "Muted")
+        row2.addWidget(self.lbl_mp3)
+        root.addLayout(row2)
+
+        self.set_language("ru")
+        self.set_no_mp3()
+
+    # --- Локализация ---
+
+    def _tr(self, key: str, ru_fb: str, en_fb: str) -> str:
+        val = tr(self._lang, key)
+        if not val or val == key or val.startswith(key):
+            return ru_fb if self._lang == "ru" else en_fb
+        return val
+
+    def set_language(self, lang: str) -> None:
+        self._lang = "en" if str(lang or "").strip().lower().startswith("en") else "ru"
+        self.btn_load.setText(self._tr("mp3_load_btn", "Загрузить MP3…", "Load MP3…"))
+        self.btn_remove.setToolTip(self._tr("mp3_remove_btn", "Убрать MP3", "Remove MP3"))
+        self.lbl_synth.setText(self._tr("mp3_balance_synth", "Синтезатор", "Synth"))
+        self.lbl_mp3.setText(self._tr("mp3_balance_mp3", "Оригинал", "Original"))
+        self.balance_slider.setToolTip(
+            self._tr("mp3_menu_title", "MP3 / оригинал", "MP3 / original")
+        )
+        self._refresh_status()
+
+    # --- Статус ---
+
+    def _refresh_status(self) -> None:
+        ru, en = _STATUS_FALLBACK.get(self._status_key, ("", ""))
+        text = self._tr(self._status_key, ru, en)
+        if self._status_extra:
+            text = "{0} · {1}".format(text, self._status_extra)
+        self.lbl_status.setText(text)
+        self.lbl_status.setStyleSheet("color: #fca5a5;" if self._error else "")
+
+    def set_loading(self, progress: float) -> None:
+        try:
+            pct = int(round(max(0.0, min(1.0, float(progress))) * 100))
+        except (TypeError, ValueError):
+            pct = 0
+        self.progress.setVisible(True)
+        self.progress.setValue(pct)
+        self._status_key = "mp3_loading"
+        self._status_extra = "{0}%".format(pct)
+        self._error = False
+        self._refresh_status()
+
+    def set_ready(self, duration_sec: float) -> None:
+        self.progress.setVisible(False)
+        self._status_key = "mp3_ready"
+        self._status_extra = _fmt_duration(duration_sec)
+        self._error = False
+        self._refresh_status()
+
+    def set_error(self, message: str) -> None:
+        self.progress.setVisible(False)
+        msg = str(message or "").strip()
+        if msg in _STATUS_FALLBACK:
+            self._status_key = msg
+            self._status_extra = ""
+        else:
+            self._status_key = "mp3_error"
+            self._status_extra = msg
+        self._error = True
+        self._refresh_status()
+
+    def set_no_mp3(self) -> None:
+        self.progress.setVisible(False)
+        self._status_key = "mp3_no_mp3"
+        self._status_extra = ""
+        self._error = False
+        self._refresh_status()
+
+    # --- Баланс ---
+
+    def balance(self) -> tuple[float, float]:
+        """(synth_gain, mp3_gain) по положению слайдера 0..100 (50 = равный баланс)."""
+        t = self.balance_slider.value() / 100.0
+        return DEFAULT_GAIN * (1.0 - t * 0.5), DEFAULT_GAIN * (0.5 + t * 0.5)
+
+    def set_balance_value(self, value: int) -> None:
+        """Программная установка слайдера без эмита balance_changed."""
+        self.balance_slider.blockSignals(True)
+        try:
+            self.balance_slider.setValue(int(max(0, min(100, int(value)))))
+        except (TypeError, ValueError):
+            pass
+        self.balance_slider.blockSignals(False)
+
+    def _on_slider_changed(self, _value: int) -> None:
+        synth_gain, mp3_gain = self.balance()
+        self.balance_changed.emit(float(synth_gain), float(mp3_gain))
+
+    # --- Выбор файла ---
+
+    def _on_pick_file(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            self._tr("mp3_load_btn", "Загрузить MP3…", "Load MP3…"),
+            "",
+            MP3_FILTER,
+        )
+        if path:
+            self.mp3_load_requested.emit(str(path))

@@ -4,8 +4,10 @@ import gc
 import threading
 from datetime import datetime, timezone
 from enum import Enum
+from pathlib import Path
 import numpy as np
 
+from core.audio_clocks import AudioClocks, OffsetConfig
 from core.audio_out import AudioOut
 from core.count_in import (
     DEFAULT_COUNT_IN_BARS,
@@ -20,6 +22,9 @@ from core.count_in import (
 )
 from core.gp_importer import LazySongHandle
 from core.models import LoopRegion, PracticeSession, Song
+from core.mp3_loader import Mp3LoadResult, Mp3Loader
+from core.mp3_mixer import Mp3Mixer
+from core.sync_map import SyncMap, compute_timeline_sha256
 from core.synth_engine import SynthEngine, render_metronome_click, render_stick_click
 from core.time_stretch import (
     MAX_STRETCH_SECONDS,
@@ -27,6 +32,38 @@ from core.time_stretch import (
     resample_fast,
     stretch_wsola,
 )
+from storage.tab_mp3_store import Mp3Binding, TabMp3Store
+
+# C1: Qt нужен только для сигналов Transport -> UI. В окружении без PySide6
+# (часть unit-тестов) подставляется no-op заглушка, поэтому core/transport.py
+# остаётся импортируемым без Qt.
+try:  # pragma: no cover - ветка зависит от окружения
+    from PySide6.QtCore import QObject as _QtObject, Signal as _QtSignal
+except Exception:  # pragma: no cover
+
+    class _QtObject:  # type: ignore[no-redef]
+        pass
+
+    def _QtSignal(*_args, **_kwargs):  # type: ignore[no-redef]
+        class _NoopSignal:
+            def connect(self, *_a, **_k):
+                return None
+
+            def disconnect(self, *_a, **_k):
+                return None
+
+            def emit(self, *_a, **_k):
+                return None
+
+        return _NoopSignal()
+
+
+class _TransportSignals(_QtObject):
+    """C1: мост Transport -> UI. Эмит идёт из фоновых потоков, Qt ставит в очередь."""
+
+    mp3_ready = _QtSignal(float)
+    mp3_progress = _QtSignal(float)
+    mp3_error = _QtSignal(str)
 
 
 class BuildState(Enum):
@@ -47,18 +84,24 @@ class Transport:
         audio_out: AudioOut,
         synth: SynthEngine,
         song_ref: str = "unknown",
+        storage_dir: str | None = None,
+        source_sha256: str = "",
     ) -> None:
         self.song_handle = song_handle
         self.audio = audio_out
         self.synth = synth
+        self._storage_dir = storage_dir
+        self._source_sha256 = str(source_sha256 or "")
 
         self.loop: LoopRegion | None = None
         self.target_track_idx: int = 0
         self.target_gain: float = 1.0
 
-        # Ручной сдвиг визуального курсора относительно звука (в миллисекундах).
-        # Положительный сдвиг = курсор отстаёт (задерживается). Отрицательный = опережает.
-        self.sync_offset_ms: int = 0
+        # C1: три раздельных offset'а (core/audio_clocks.py). sync_offset_ms —
+        # только аудио-видео (UI-курсор), mp3_offset_ms — только привязка внешнего
+        # файла, input_offset_ms — только вход AudioIn (Этап E). Знак sync_offset_ms:
+        # положительный = курсор отстаёт (visual = audible - offset), не инвертировать.
+        self._offsets = OffsetConfig()
 
         self.metro_mode: str = "all"
         self.metro_volume: float = 0.70
@@ -77,6 +120,29 @@ class Transport:
         self._mp3_gen: int = 0
         self._mp3_buf: np.ndarray | None = None
         self._build_state: BuildState = BuildState.IDLE
+
+        # --- C1: привязка MP3/WAV, фоновое декодирование и баланс громкости ---
+        self._mp3_mixer = Mp3Mixer()
+        self._mp3_loader = Mp3Loader(
+            on_ready=self._on_mp3_ready,
+            on_error=self._on_mp3_error,
+            on_progress=self._on_mp3_progress,
+        )
+        self._mp3_binding: Mp3Binding | None = None
+        self._mp3_result: Mp3LoadResult | None = None
+        self._mp3_pending_gen: int = 0
+        self._sync_map = SyncMap()
+        self._tab_mp3_store: TabMp3Store | None = (
+            TabMp3Store(storage_dir) if storage_dir else None
+        )
+        self._mp3_lock = threading.Lock()
+        self._signals = _TransportSignals()
+        setter = getattr(self.audio, "set_mp3_mixer", None)
+        if callable(setter):
+            try:
+                setter(self._mp3_mixer)
+            except Exception:
+                pass
 
         self._is_playing: bool = False
         self._play_start_sample: int = 0
@@ -145,8 +211,334 @@ class Transport:
 
     # --- Синхронизация курсора ---
 
+    @property
+    def sync_offset_ms(self) -> int:
+        """C1: сдвиг курсора аудио-видео (живёт в OffsetConfig, clamp -300..+300)."""
+        return int(self._offsets.sync_offset_ms)
+
+    @sync_offset_ms.setter
+    def sync_offset_ms(self, ms: int) -> None:
+        self._offsets.sync_offset_ms = int(ms)
+
     def set_sync_offset_ms(self, ms: int) -> None:
-        self.sync_offset_ms = max(-300, min(300, int(ms)))
+        self.sync_offset_ms = int(ms)
+
+    # --- C1: MP3/WAV (привязка, фоновое декодирование, баланс) ---
+
+    @property
+    def offsets(self) -> OffsetConfig:
+        return self._offsets
+
+    @property
+    def mp3_mixer(self) -> Mp3Mixer:
+        return self._mp3_mixer
+
+    @property
+    def mp3_ready(self):
+        """Qt-сигнал mp3_ready(float duration_sec) — для connect из UI."""
+        return self._signals.mp3_ready
+
+    @property
+    def mp3_progress(self):
+        """Qt-сигнал mp3_progress(float 0..1) — прогресс фонового декодирования."""
+        return self._signals.mp3_progress
+
+    @property
+    def mp3_error(self):
+        """Qt-сигнал mp3_error(str) — i18n-ключ mp3_err_* либо текст ошибки."""
+        return self._signals.mp3_error
+
+    @property
+    def mp3_available(self) -> bool:
+        return self._mp3_buf is not None
+
+    @property
+    def mp3_offset_ms(self) -> int:
+        return int(self._offsets.mp3_offset_ms)
+
+    @property
+    def mp3_binding(self) -> Mp3Binding | None:
+        return self._mp3_binding
+
+    @property
+    def mp3_duration_seconds(self) -> float:
+        res = self._mp3_result
+        return float(getattr(res, "duration_seconds", 0.0) or 0.0) if res is not None else 0.0
+
+    @property
+    def preroll_mutes_mp3(self) -> bool:
+        """C1: контракт Count-in — во время отсчёта/разгона MP3 молчит."""
+        return True
+
+    @property
+    def mp3_store_read_only(self) -> bool:
+        store = self._tab_mp3_store
+        return bool(getattr(store, "read_only", False)) if store is not None else False
+
+    @property
+    def mp3_store_warning(self) -> str:
+        store = self._tab_mp3_store
+        return str(getattr(store, "warning", "") or "") if store is not None else ""
+
+    def _get_mp3_store(self) -> TabMp3Store | None:
+        """Ленивое создание хранилища привязок (без storage_dir — не пишем на диск)."""
+        if self._tab_mp3_store is None:
+            if not self._storage_dir:
+                return None
+            try:
+                self._tab_mp3_store = TabMp3Store(self._storage_dir)
+            except Exception:
+                return None
+        return self._tab_mp3_store
+
+    def _song_keys(self) -> tuple[str, str]:
+        """(source_sha256, timeline_sha256) для привязки MP3; пустые, если песни нет."""
+        if self.song_handle is None or not self._source_sha256:
+            return "", ""
+        try:
+            song = self.song_handle.get_song()
+            return self._source_sha256, compute_timeline_sha256(song)
+        except Exception:
+            return "", ""
+
+    def _sample_rate(self) -> int:
+        try:
+            sr = int(self.audio.sample_rate)
+        except Exception:
+            sr = 0
+        return sr if sr > 0 else 48000
+
+    def _mp3_affine(self, sr: int) -> tuple[float, int]:
+        """Аффинное приближение карты синхронизации: mp3 = intercept + tab * slope.
+
+        C1: SyncMap пустая (identity) -> slope = 1.0, intercept = mp3_offset_samples.
+        КОНТРАКТ: снимок (buf, slope, intercept) рассчитан на буфер MP3, УЖЕ
+        выровненный по сетке табулатуры; в C2 это обеспечит core/mp3_resampler.py
+        (после ресемплинга карта снова identity и аффинность остаётся точной).
+        """
+        off = self._offsets.mp3_offset_samples(sr)
+        try:
+            total = max(1, int(self.song_handle.get_song().total_samples()))
+        except Exception:
+            total = 48000
+        m0 = self._sync_map.tab_to_mp3(max(0, off))
+        m1 = self._sync_map.tab_to_mp3(max(0, total + off))
+        slope = (m1 - m0) / float(total) if total > 0 else 1.0
+        return float(slope), int(m0)
+
+    def _publish_mp3_state(self) -> None:
+        """Публикует аффинный снимок MP3 в AudioOut (или снимает его)."""
+        setter = getattr(self.audio, "set_mp3_state", None)
+        if not callable(setter):
+            return
+        try:
+            buf = self._mp3_buf
+            if buf is None or int(getattr(buf, "shape", (0,))[0]) <= 0:
+                setter(None)
+                return
+            slope, intercept = self._mp3_affine(self._sample_rate())
+            setter((buf, float(slope), int(intercept)))
+        except Exception:
+            pass
+
+    def attach_mp3(self, mp3_path, mp3_offset_ms: int = 0) -> bool:
+        """C1: привязывает MP3/WAV к песне и запускает фоновое декодирование."""
+        return self._attach_mp3_impl(Path(str(mp3_path)), int(mp3_offset_ms), None, persist=True)
+
+    def _attach_mp3_impl(
+        self,
+        path: Path,
+        offset_ms: int,
+        restored: Mp3Binding | None,
+        persist: bool,
+    ) -> bool:
+        if self.song_handle is None:
+            return False
+        with self._mp3_lock:
+            # _mp3_gen растёт ТОЛЬКО здесь, в detach_mp3 и в release_buffers.
+            self._mp3_gen += 1
+            gen = self._mp3_gen
+            self._mp3_pending_gen = gen
+            self._offsets.mp3_offset_ms = int(offset_ms)
+            if restored is not None:
+                self._sync_map = SyncMap.from_dict(restored.sync_map)
+                binding = restored
+                binding.mp3_offset_ms = int(self._offsets.mp3_offset_ms)
+            else:
+                self._sync_map = SyncMap()
+                binding = Mp3Binding(
+                    mp3_path=str(path),
+                    mp3_offset_ms=int(self._offsets.mp3_offset_ms),
+                    sync_map=self._sync_map.to_dict(),
+                    created_at=datetime.now(timezone.utc).isoformat(),
+                    mp3_sha256=None,
+                )
+            self._mp3_binding = binding
+            if persist:
+                src_sha, tl_sha = self._song_keys()
+                store = self._get_mp3_store()
+                if store is not None and src_sha and tl_sha:
+                    store.set_binding(src_sha, tl_sha, binding)
+            self._mp3_loader.load_async(path, gen)
+        return True
+
+    def detach_mp3(self) -> None:
+        """C1: отвязывает MP3, освобождает буфер и удаляет привязку из хранилища."""
+        with self._mp3_lock:
+            self._mp3_gen += 1
+            self._mp3_pending_gen = self._mp3_gen
+            try:
+                self._mp3_loader.cancel()
+                self._mp3_loader.unload()
+            except Exception:
+                pass
+            self._mp3_buf = None
+            self._mp3_result = None
+            self._mp3_binding = None
+            self._sync_map = SyncMap()
+            src_sha, tl_sha = self._song_keys()
+            store = self._get_mp3_store()
+            if store is not None and src_sha and tl_sha:
+                store.remove_binding(src_sha, tl_sha)
+        self._publish_mp3_state()
+
+    def set_mp3_offset(self, offset_ms: int) -> None:
+        """C1: сдвиг привязки MP3. Файл НЕ перечитывается (_mp3_gen не растёт)."""
+        with self._mp3_lock:
+            self._offsets.mp3_offset_ms = int(offset_ms)
+            binding = self._mp3_binding
+            if binding is not None:
+                binding.mp3_offset_ms = int(self._offsets.mp3_offset_ms)
+                src_sha, tl_sha = self._song_keys()
+                store = self._get_mp3_store()
+                if store is not None and src_sha and tl_sha:
+                    store.set_binding(src_sha, tl_sha, binding)
+        self._publish_mp3_state()
+
+    def restore_mp3_binding(self) -> bool:
+        """C1: восстанавливает привязку MP3 по (source_sha256, timeline_sha256)."""
+        if self.song_handle is None or not self._source_sha256:
+            return False
+        if self._mp3_buf is not None or self._mp3_binding is not None:
+            return False
+        src_sha, tl_sha = self._song_keys()
+        store = self._get_mp3_store()
+        if store is None or not src_sha or not tl_sha:
+            return False
+        binding = store.get_binding(src_sha, tl_sha)
+        if binding is None:
+            return False
+        if not Path(binding.mp3_path).is_file():
+            self._emit_mp3_error(
+                "Файл привязки не найден: {0}".format(binding.mp3_path),
+                "mp3_err_not_found",
+            )
+            return False
+        return self._attach_mp3_impl(
+            Path(binding.mp3_path), int(binding.mp3_offset_ms), binding, persist=False
+        )
+
+    def _on_mp3_ready(self, result: Mp3LoadResult) -> None:
+        """C1: публикация готового буфера (вызывается из потока загрузчика)."""
+        with self._mp3_lock:
+            if self._mp3_pending_gen != self._mp3_gen:
+                return
+            self._mp3_result = result
+            self._mp3_buf = result.buffer
+            duration = float(getattr(result, "duration_seconds", 0.0) or 0.0)
+        self._publish_mp3_state()
+        try:
+            self._signals.mp3_ready.emit(duration)
+        except Exception:
+            pass
+
+    def _on_mp3_error(self, result: Mp3LoadResult) -> None:
+        with self._mp3_lock:
+            if self._mp3_pending_gen != self._mp3_gen:
+                return
+            self._mp3_buf = None
+            self._mp3_result = result
+        self._publish_mp3_state()
+        self._emit_mp3_error(
+            str(getattr(result, "error_message", "") or ""),
+            str(getattr(result, "error_key", "") or ""),
+        )
+
+    def _emit_mp3_error(self, message: str, key: str = "") -> None:
+        payload = str(key or message or "")
+        if not payload:
+            return
+        try:
+            self._signals.mp3_error.emit(payload)
+        except Exception:
+            pass
+
+    def _on_mp3_progress(self, fraction: float) -> None:
+        with self._mp3_lock:
+            if self._mp3_pending_gen != self._mp3_gen:
+                return
+        try:
+            self._signals.mp3_progress.emit(float(fraction))
+        except Exception:
+            pass
+
+    def get_clocks(self) -> AudioClocks:
+        """C1: единый неизменяемый снимок аудио-часов (формулы C0.3).
+
+        ИНВАРИАНТ: sync_offset_ms влияет ТОЛЬКО на visual_sample (UI),
+        mp3_offset_ms влияет ТОЛЬКО на mp3_sample (аудио); смешивать нельзя.
+        Знак sync_offset_ms — как в visual_sample_pos (положительный = курсор
+        отстаёт, поэтому вычитание).
+        """
+        in_pre = False
+        raw_pos = int(self._play_start_sample)
+        loops = 0
+        audio = self.audio
+        if audio is not None:
+            try:
+                in_pre, raw_pos, loops = audio.get_smooth_playback_state()
+            except Exception:
+                in_pre, raw_pos, loops = False, int(self._play_start_sample), 0
+        if not self._is_playing:
+            in_pre = False
+            raw_pos = int(self._play_start_sample)
+
+        sr = self._sample_rate()
+        audible = int(self._play_start_sample) if in_pre else int(raw_pos)
+        visual = max(0, audible - int(self._offsets.sync_offset_samples(sr)))
+
+        mp3_len = 0
+        buf = self._mp3_buf
+        if buf is not None:
+            try:
+                mp3_len = int(buf.shape[0])
+            except Exception:
+                mp3_len = 0
+        if mp3_len > 0:
+            tab_with_offset = max(0, audible + int(self._offsets.mp3_offset_samples(sr)))
+            mp3_sample = int(self._sync_map.tab_to_mp3(tab_with_offset))
+            mp3_sample = max(0, min(mp3_sample, mp3_len - 1))
+        else:
+            mp3_sample = 0
+
+        return AudioClocks(
+            audible_sample=audible,
+            visual_sample=visual,
+            mp3_sample=mp3_sample,
+            in_preroll=bool(in_pre),
+            completed_loops=int(loops),
+            mp3_available=mp3_len > 0,
+        )
+
+    def shutdown(self) -> None:
+        """C1: полная остановка транспорта (смена песни / выход приложения)."""
+        try:
+            self._mp3_loader.cancel()
+            self._mp3_loader.unload()
+            self._mp3_loader.shutdown()
+        except Exception:
+            pass
+        self.release_buffers()
 
     # --- Микшер ---
 
@@ -233,6 +625,11 @@ class Transport:
                 self._build_state = BuildState.READY
                 self._stretch_cache.clear()
                 self._rebuild_playback_buffer_async(keep_pos=True, with_preroll=True)
+                # C1: автовосстановление привязки MP3/WAV по (source_sha256, timeline_sha256)
+                try:
+                    self.restore_mp3_binding()
+                except Exception:
+                    pass
                 if callable(on_ready):
                     on_ready(None)
             except Exception as exc:
@@ -263,6 +660,13 @@ class Transport:
         del old_buffers
         self._stretch_cache.clear()
         self._mp3_buf = None
+        self._mp3_result = None
+        self._mp3_pending_gen = self._mp3_gen
+        try:
+            # C1: отменяем незавершённое декодирование MP3 (генерация уже выросла)
+            self._mp3_loader.cancel()
+        except Exception:
+            pass
         self._tracks_ready = False
         self._is_rebuilding_buffer = False
         self._rebuild_pending = False
@@ -285,6 +689,8 @@ class Transport:
                 )
             except Exception:
                 pass
+        # C1: снимаем аффинный снимок MP3 в AudioOut (буфер уже освобождён)
+        self._publish_mp3_state()
         gc.collect()
 
     @property
@@ -329,11 +735,9 @@ class Transport:
     @property
     def visual_sample_pos(self) -> int:
         base = self.audible_sample_pos
-        try:
-            sr = float(self.audio.sample_rate)
-        except Exception:
-            sr = 48000.0
-        off = int(round(self.sync_offset_ms * sr / 1000.0))
+        sr = self._sample_rate()
+        # Знак как в core/audio_clocks.py: положительный sync_offset_ms = курсор отстаёт.
+        off = int(self._offsets.sync_offset_samples(sr))
         val = max(0, base - off)
         try:
             total = self.song_handle.get_song().total_samples() if self.song_handle is not None else 0

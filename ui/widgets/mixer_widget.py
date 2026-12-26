@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
 )
 
 from core.models import Track
+from ui.widgets.mp3_controls_widget import Mp3ControlsWidget
 
 
 class MixerWidget(QScrollArea):
@@ -37,12 +38,25 @@ class MixerWidget(QScrollArea):
 
         self._solo_idx: int | None = None
         self._solo_btns: dict[int, QPushButton] = {}
+        self._track_cards: list[QFrame] = []
+
+        # C1: карточка MP3/оригинал живёт слева и НЕ пересоздаётся в set_tracks()
+        self._mp3_card = QFrame()
+        self._mp3_card.setProperty("class", "DockCard")
+        self._mp3_card.setFixedWidth(292)
+        ml = QVBoxLayout(self._mp3_card)
+        ml.setContentsMargins(8, 5, 8, 5)
+        ml.setSpacing(2)
+        self.mp3_panel = Mp3ControlsWidget(self._mp3_card)
+        ml.addWidget(self.mp3_panel)
+        self._layout.insertWidget(0, self._mp3_card)
 
     def set_tracks(self, tracks: list[Track]) -> None:
-        while self._layout.count() > 1:
-            item = self._layout.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
+        # Удаляем только карточки дорожек (карточка MP3 остаётся на месте)
+        for card in self._track_cards:
+            self._layout.removeWidget(card)
+            card.deleteLater()
+        self._track_cards.clear()
         self._solo_idx = None
         self._solo_btns.clear()
 
@@ -99,6 +113,7 @@ class MixerWidget(QScrollArea):
             sld.valueChanged.connect(lambda _v, i=idx, s=sld, m=btn_m, sb=btn_s: self._emit(i, s, m, sb))
 
             self._layout.insertWidget(self._layout.count() - 1, card)
+            self._track_cards.append(card)
 
     def _on_solo(self, checked: bool, idx: int, sld: QSlider, btn_m: QPushButton, btn_s: QPushButton) -> None:
         if checked:
