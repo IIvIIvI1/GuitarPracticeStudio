@@ -85,10 +85,18 @@ STRINGS: dict[str, dict[str, str]] = {
         "sync_banner_prefix": "Синхронизация",
         # C3.3: авто-оценка сдвига MP3 по пикам атак
         "sync_auto_offset": "Авто-оценка сдвига MP3",
-        "sync_auto_offset_hint": "Найти сдвиг по пикам атак (±300 мс)",
+        "sync_auto_offset_hint": "Найти сдвиг по пикам атак (±15 с)",
         "sync_auto_offset_result": "Сдвиг MP3: {0:+d} мс",
         "sync_auto_offset_low": "Слабое совпадение пиков — проверьте сдвиг вручную",
         "sync_auto_offset_pending": "Пики MP3 ещё считаются — повторите через секунду",
+        # C3.4: наглядная синхронизация MP3 (кнопки панели, шаги, tooltip, сетка тактов)
+        "mp3_sync_btn": "Синхронизация",
+        "mp3_auto_fit_btn": "Авто-подгон",
+        "mp3_sync_reset_btn": "Сброс точек",
+        "mp3_check_junction_btn": "Проверить стык",
+        "sync_steps": "1. Нажмите «Авто-подгон» или совместите 1-й такт с началом музыки. 2. При расхождении темпа поставьте точку на такте и подтяните волну MP3",
+        "sync_point_tooltip": "Такт {0} ({1}) ↔ MP3 {2}",
+        "sync_bar_short": "Т.{0}",
         # C3.2: каподастр (подпись на грифе)
         "capo_badge": "Капо {0}",
         # C3: транспонирование (только звук, табы не меняются)
@@ -179,10 +187,18 @@ STRINGS: dict[str, dict[str, str]] = {
         "sync_banner_prefix": "Sync",
         # C3.3: auto-estimate MP3 offset by attack peaks
         "sync_auto_offset": "Auto-estimate MP3 offset",
-        "sync_auto_offset_hint": "Align by attack peaks (±300 ms)",
+        "sync_auto_offset_hint": "Align by attack peaks (±15 s)",
         "sync_auto_offset_result": "MP3 offset: {0:+d} ms",
         "sync_auto_offset_low": "Weak peak match — verify offset manually",
         "sync_auto_offset_pending": "MP3 peaks are still being computed — try again in a second",
+        # C3.4: visual MP3 sync (panel buttons, steps, tooltip, bar grid)
+        "mp3_sync_btn": "Sync",
+        "mp3_auto_fit_btn": "Auto-fit",
+        "mp3_sync_reset_btn": "Reset points",
+        "mp3_check_junction_btn": "Check junction",
+        "sync_steps": "1. Press “Auto-fit” or align bar 1 with the music start. 2. If the tempo drifts, place a point on the bar and drag the MP3 wave",
+        "sync_point_tooltip": "Bar {0} ({1}) ↔ MP3 {2}",
+        "sync_bar_short": "B.{0}",
         # C3.2: capo badge on the fretboard
         "capo_badge": "Capo {0}",
         # C3: transpose (audio only, tabs stay unchanged)

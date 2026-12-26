@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import time
 import numpy as np
 import sounddevice as sd
@@ -275,10 +276,29 @@ class AudioOut:
                     )
                     mp3_pos = int(mp3_intercept + orig_at * mp3_slope)
                     if mp3_pos < 0:
-                        mp3_pos = 0
-                    mp3_mixer.mix_into(
-                        outdata[filled : filled + take], None, -1, mp3_buf, mp3_pos, False
-                    )
+                        # C3.4: отрицательный сдвиг MP3 — до начала буфера MP3 молчит;
+                        # вычисляем, с какого кадра блока MP3 реально вступает
+                        # (срез-вью без аллокаций, mp3_pos < 0 больше не «залипает» в 0).
+                        step = float(mp3_slope) if mp3_slope else 0.0
+                        skip = take if step <= 1e-9 else int(math.ceil(-mp3_pos / step))
+                        if skip < 0:
+                            skip = 0
+                        if skip < take:
+                            start_pos = int(mp3_pos + skip * step)
+                            if start_pos < 0:
+                                start_pos = 0
+                            mp3_mixer.mix_into(
+                                outdata[filled + skip : filled + take],
+                                None,
+                                -1,
+                                mp3_buf,
+                                start_pos,
+                                False,
+                            )
+                    else:
+                        mp3_mixer.mix_into(
+                            outdata[filled : filled + take], None, -1, mp3_buf, mp3_pos, False
+                        )
 
                 self.play_cursor = s1
                 filled += take

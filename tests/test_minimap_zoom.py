@@ -26,6 +26,7 @@ from ui.i18n import STRINGS
 from ui.main_window import MainWindow
 from ui.widgets.minimap_widget import (
     PEAK_STRIP_H,
+    STRIP_H_MAX,
     STRIP_H_REF,
     WIDGET_HEIGHT,
     WIDGET_HEIGHT_SYNC,
@@ -37,7 +38,7 @@ from ui.widgets.sync_points_overlay import SyncPointsOverlay
 _app = QApplication.instance() or QApplication([])
 
 WIDTH = 400
-HEIGHT = 96
+HEIGHT = WIDGET_HEIGHT_SYNC  # C3.4: 128 px в режиме синхронизации
 TAB_TOTAL = 48000
 MP3_TOTAL = 48000
 
@@ -80,42 +81,44 @@ class MinimapZoomBase(unittest.TestCase):
 
 class MinimapGeometryTests(MinimapZoomBase):
     def test_widget_height_adaptive(self):
-        """C3.2: 58 px в обычном режиме, 96 px только в режиме синхронизации."""
+        """C3.2/C3.4: 58 px в обычном режиме, 128 px только в режиме синхронизации."""
         self.assertEqual(WIDGET_HEIGHT, 58)
-        self.assertEqual(WIDGET_HEIGHT_SYNC, 96)
+        self.assertEqual(WIDGET_HEIGHT_SYNC, 128)
         m = MinimapWidget()
         self.assertEqual(m.height(), 58, "обычный режим — компактная высота")
         self.assertEqual(m.minimumHeight(), 58)
         self.assertEqual(m.maximumHeight(), 58)
 
         m.set_sync_editing_enabled(True)
-        self.assertEqual(m.height(), 96, "режим синхронизации раскрывает карту")
-        self.assertEqual(m.maximumHeight(), 96)
+        self.assertEqual(m.height(), 128, "режим синхронизации раскрывает карту")
+        self.assertEqual(m.maximumHeight(), 128)
 
         m.set_sync_editing_enabled(False)
         self.assertEqual(m.height(), 58, "после выхода из режима — снова 58 px")
         self.assertEqual(m.maximumHeight(), 58)
         m.deleteLater()
 
-        # База тестов работает в режиме синхронизации → 96 px
+        # База тестов работает в режиме синхронизации → 128 px
         self.assertEqual(self.minimap.height(), HEIGHT)
 
     def test_strip_and_body_scale_with_height(self):
-        strip_h = max(12.0, STRIP_H_REF * (HEIGHT / 96.0))
+        strip_h = min(STRIP_H_MAX, max(12.0, STRIP_H_REF * (HEIGHT / 96.0)))
         self.assertAlmostEqual(self.minimap._strip_bottom, 3.0 + strip_h, places=3)
         self.assertAlmostEqual(self.minimap._body_top, 3.0 + strip_h + 2.0, places=3)
-        # C3.3: в режиме синхронизации снизу зарезервирована полоса пиков Tab/MP3
-        self.assertAlmostEqual(self.minimap._body_bottom, HEIGHT - 6.0 - PEAK_STRIP_H, places=3)
+        # C3.3/C3.4: снизу полоса пиков Tab/MP3 (58 px) + 1 px зазор до дорожек
+        self.assertAlmostEqual(
+            self.minimap._body_bottom, HEIGHT - 6.0 - PEAK_STRIP_H - 1.0, places=3
+        )
         self.assertTrue(self.minimap.in_section_strip(QPointF(200.0, 10.0)))
         self.assertFalse(
             self.minimap.in_section_strip(QPointF(200.0, 30.0)),
-            "при 96 px тело карты начинается ниже полосы секций",
+            "при 128 px тело карты начинается ниже полосы секций",
         )
 
         # Обычный режим 58 px: полоса секций и тело масштабируются пропорционально
         m = MinimapWidget()
         self.assertEqual(m.height(), WIDGET_HEIGHT)
-        strip_h58 = max(12.0, STRIP_H_REF * (WIDGET_HEIGHT / 96.0))
+        strip_h58 = min(STRIP_H_MAX, max(12.0, STRIP_H_REF * (WIDGET_HEIGHT / 96.0)))
         self.assertAlmostEqual(m._strip_bottom, 3.0 + strip_h58, places=3)
         self.assertAlmostEqual(m._body_top, 3.0 + strip_h58 + 2.0, places=3)
         self.assertAlmostEqual(m._body_bottom, WIDGET_HEIGHT - 6.0, places=3)
@@ -299,6 +302,7 @@ class _ZoomHost:
     _on_minimap_sync_map_changed = MainWindow._on_minimap_sync_map_changed
     _on_toggle_sync_edit_mode = MainWindow._on_toggle_sync_edit_mode
     _set_sync_edit_mode = MainWindow._set_sync_edit_mode
+    _sync_panel_sync_checkbox = MainWindow._sync_panel_sync_checkbox
     _sync_sync_banner = MainWindow._sync_sync_banner
     _sync_minimap_zoom_controls = MainWindow._sync_minimap_zoom_controls
     _on_minimap_zoom_changed = MainWindow._on_minimap_zoom_changed
@@ -316,7 +320,9 @@ class SyncBannerTests(unittest.TestCase):
         host._set_sync_edit_mode(True)
         self.assertTrue(host.sync_banner.isVisible(), "баннер показан в режиме синхронизации")
         self.assertIn("Синхронизация", host.sync_banner_lbl.text())
-        self.assertIn("ЛКМ", host.sync_banner_lbl.text(), "текст из sync_mode_hint (ru)")
+        # C3.4: пошаговая подсказка из sync_steps (ru)
+        self.assertIn("Авто-подгон", host.sync_banner_lbl.text())
+        self.assertIn("1.", host.sync_banner_lbl.text())
         self.assertTrue(host.minimap_zoom.isVisible(), "панель зума видна в режиме синхронизации")
         self.assertFalse(host.minimap_scroll.isVisible(), "при 1x скроллбар не нужен")
 
@@ -330,7 +336,7 @@ class SyncBannerTests(unittest.TestCase):
         host.lang = "en"
         host._update_mix_summary()
         self.assertIn("Sync", host.sync_banner_lbl.text())
-        self.assertIn("click", host.sync_banner_lbl.text())
+        self.assertIn("Auto-fit", host.sync_banner_lbl.text())
 
         host._set_sync_edit_mode(False)
         self.assertFalse(host.sync_banner.isVisible(), "баннер скрыт при выходе из режима")

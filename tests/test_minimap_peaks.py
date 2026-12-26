@@ -37,14 +37,14 @@ from core.sync_map import SyncMap, SyncPoint
 from core.transport import Transport
 from ui.i18n import STRINGS
 from ui.main_window import MainWindow
-from ui.widgets.minimap_widget import MinimapWidget
+from ui.widgets.minimap_widget import WIDGET_HEIGHT_SYNC, MinimapWidget
 from ui.widgets.sync_points_overlay import SyncPointsOverlay
 
 _app = QApplication.instance() or QApplication([])
 
 SR = 48000
 WIDTH = 400
-HEIGHT_SYNC = 96
+HEIGHT_SYNC = WIDGET_HEIGHT_SYNC  # C3.4: 128 px (две дорожки пиков по 28 px)
 TAB_TOTAL = SR * 4
 MP3_TOTAL = SR * 4
 
@@ -204,6 +204,9 @@ class MinimapPeaksPaintTests(MinimapPeaksBase):
             "QRectF(",
             "QPoint(",
             "QPolygonF(",
+            "QLineF(",
+            "QPainterPath(",
+            "QFontMetrics(",
         )
         for cls in (MinimapWidget, SyncPointsOverlay):
             src = inspect.getsource(cls.paintEvent)
@@ -230,6 +233,103 @@ class MinimapPeaksPaintTests(MinimapPeaksBase):
             median_ms,
             5.0,
             f"медиана кадра мини-карты с пиками {median_ms:.3f} мс (бюджет < 5 мс)",
+        )
+
+
+class MinimapSyncVisualC34Tests(MinimapPeaksBase):
+    """C3.4: дорожки пиков 28 px, «шапки», сетка тактов с подписями, бюджет кадра."""
+
+    def _enable_sync_with_grid(self):
+        self._enable_sync()
+        self.minimap.set_measure_grid(
+            [0, SR, SR * 2, SR * 3, SR * 4], [1, 2, 3, 4, 5], sample_rate=SR
+        )
+
+    def test_peak_rows_are_28px(self):
+        self._enable_sync()
+        env = _tab_env([300, 800, 1300, 1800, 2300, 2800, 3300])
+        self.minimap.set_peak_envelopes(env, env, 0)
+        tab_top = self.minimap._tab_row_top
+        mp3_top = self.minimap._mp3_row_top
+        self.assertAlmostEqual(tab_top, self.minimap._peak_strip_top, places=3)
+        self.assertAlmostEqual(mp3_top - tab_top, 30.0, places=3, msg="28 px дорожка + 2 px зазор")
+        self.assertAlmostEqual(
+            self.minimap._peak_strip_bottom - self.minimap._peak_strip_top, 58.0, places=3
+        )
+        rects = self.minimap.peak_rects_tab
+        self.assertTrue(rects)
+        for r in rects:
+            self.assertGreaterEqual(r.top(), tab_top - 0.01)
+            self.assertLessEqual(r.bottom(), tab_top + 28.01)
+            self.assertGreaterEqual(r.height(), 1.5)
+        self.assertTrue(self.minimap.peak_caps_tab, "громкие пики получают яркую «шапку»")
+        for r in self.minimap.peak_rects_mp3:
+            self.assertGreaterEqual(r.top(), mp3_top - 0.01)
+            self.assertLessEqual(r.bottom(), mp3_top + 28.01)
+
+    def test_bar_grid_lines_and_labels(self):
+        self._enable_sync_with_grid()
+        self.minimap.set_peak_envelopes(_tab_env([300, 800]), None, 0)
+        lines = self.minimap.bar_lines
+        labels = self.minimap.bar_labels
+        self.assertEqual(len(lines), 5, "по риске на каждый такт в видимом окне")
+        self.assertEqual([t for _, t in labels], ["Т.1", "Т.2", "Т.3", "Т.4", "Т.5"])
+        strip_h = self.minimap._peak_strip_bottom - self.minimap._peak_strip_top
+        for r in lines:
+            self.assertAlmostEqual(r.top(), self.minimap._peak_strip_top, places=3)
+            self.assertAlmostEqual(r.height(), strip_h, places=3)
+        # Подписи не налезают друг на друга
+        xs = [r.left() for r, _ in labels]
+        for a, b in zip(xs, xs[1:]):
+            self.assertGreaterEqual(b - a, 20.0)
+        # Английский язык -> «B.N»
+        self.minimap.set_language("en")
+        self.assertEqual([t for _, t in self.minimap.bar_labels][0], "B.1")
+
+    def test_bar_grid_rebuilds_on_zoom_and_scroll(self):
+        self._enable_sync_with_grid()
+        self.minimap.set_peak_envelopes(_tab_env([300, 800]), None, 0)
+        before = [t for _, t in self.minimap.bar_labels]
+        self.minimap.set_zoom(4)
+        zoomed = [t for _, t in self.minimap.bar_labels]
+        self.assertNotEqual(before, zoomed, "зум 4x пересчитывает сетку тактов")
+        self.assertIn("Т.1", zoomed)
+        self.assertNotIn("Т.4", zoomed, "в окне 4x видны только первые такты")
+        self.minimap.scroll_view(SR * 2)
+        scrolled = [t for _, t in self.minimap.bar_labels]
+        self.assertIn("Т.3", scrolled, "прокрутка показывает подписи своего окна")
+        self.assertNotIn("Т.1", scrolled)
+
+    def test_overlay_anchors_on_peak_rows(self):
+        self._enable_sync()
+        overlay = self.minimap.sync_overlay
+        self.assertEqual(overlay._y_tab, int(round(self.minimap._tab_row_top + 14.0)))
+        self.assertEqual(overlay._y_mp3, int(round(self.minimap._mp3_row_top + 14.0)))
+        self.minimap.set_sync_editing_enabled(False)
+        # Вне sync-режима карта снова 58 px: якоря возвращаются к формуле по высоте
+        self.assertEqual(overlay._y_tab, max(24, int(round(58 * 0.5))))
+
+    def test_render_with_grid_and_peaks_under_budget(self):
+        self._enable_sync_with_grid()
+        tab = _tab_env([300, 700, 1100, 1500, 1900, 2300, 2700, 3100, 3500])
+        mp3 = _click_audio_env([420, 820, 1220, 1620, 2020, 2420, 2820, 3220, 3620])
+        self.minimap.set_peak_envelopes(tab, mp3, 120)
+        self.assertTrue(self.minimap.bar_lines)
+        self.assertTrue(self.minimap.bar_labels)
+        pix = QPixmap(WIDTH, HEIGHT_SYNC)
+        for _ in range(3):
+            self.minimap.render(pix)
+        samples = []
+        for _ in range(20):
+            t0 = time.perf_counter()
+            self.minimap.render(pix)
+            samples.append((time.perf_counter() - t0) * 1000.0)
+        median_ms = statistics.median(samples)
+        print(f"\n[C3.4] minimap paint with grid+peaks: {median_ms:.3f} ms")
+        self.assertLess(
+            median_ms,
+            5.0,
+            f"медиана кадра мини-карты с сеткой и пиками {median_ms:.3f} мс (бюджет < 5 мс)",
         )
 
 

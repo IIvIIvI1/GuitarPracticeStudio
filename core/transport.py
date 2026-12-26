@@ -27,6 +27,7 @@ from core.mp3_loader import Mp3LoadResult, Mp3Loader
 from core.mp3_mixer import Mp3Mixer
 from core.mp3_resampler import resample_mp3_by_sync_map
 from core.peak_envelope import (
+    MAX_OFFSET_MS,
     PeakEnvelope,
     compute_peak_envelope,
     correlation_score,
@@ -389,12 +390,13 @@ class Transport:
 
         threading.Thread(target=_worker, daemon=True, name="Mp3Peaks").start()
 
-    def auto_align_mp3_offset(self, max_offset_ms: int = 300) -> int | None:
-        """C3.3: авто-оценка и применение mp3_offset_ms по пикам Tab и MP3.
+    def auto_align_mp3_offset(self, max_offset_ms: int = MAX_OFFSET_MS) -> int | None:
+        """C3.3/C3.4: авто-оценка и применение mp3_offset_ms по пикам Tab и MP3.
 
-        Возвращает применённый сдвиг (мс) в пределах ±max_offset_ms или None,
-        если огибающих ещё нет. Совпадение пиков сохраняется в
-        last_auto_offset_score (0..1) для предупреждения о слабой корреляции.
+        C3.4: диапазон по умолчанию ±15 с (MAX_OFFSET_MS), т.к. вступления
+        MP3 часто сдвинуты на 1–10 секунд. Возвращает применённый сдвиг (мс)
+        в пределах ±max_offset_ms или None, если огибающих ещё нет.
+        Совпадение пиков сохраняется в last_auto_offset_score (0..1).
         """
         tab_env = self._tab_env
         with self._mp3_lock:
@@ -443,11 +445,21 @@ class Transport:
         через core/mp3_resampler.py), отображение «табулатура -> буфер» —
         чистая identity: slope = 1.0, intercept = 0 (mp3_offset_samples тоже
         запечён при выравнивании как tab_offset).
-        C1: SyncMap пустая (identity) -> slope = 1.0, intercept = mp3_offset_samples.
+        C1: SyncMap пустая (identity) -> slope = 1.0, intercept = mp3_offset_samples
+        (включая ОТРИЦАТЕЛЬНЫЙ сдвиг: до начала MP3 звучит тишина — см.
+        core/audio_out.py, где mp3_pos < 0 означает «пропустить начало блока»).
+        Одна точка карты — тоже линейный сдвиг slope = 1.0.
         """
         if self._mp3_aligned:
             return 1.0, 0
         off = self._offsets.mp3_offset_samples(sr)
+        points = self._sync_map.points
+        if len(points) == 0:
+            # C3.4: без карты сдвиг — чистый intercept (знак сохраняем!)
+            return 1.0, int(off)
+        if len(points) == 1:
+            p = points[0]
+            return 1.0, int(p.mp3_sample - p.tab_sample + off)
         try:
             total = max(1, int(self.song_handle.get_song().total_samples()))
         except Exception:

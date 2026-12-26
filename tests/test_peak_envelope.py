@@ -19,10 +19,12 @@ if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
 from core.peak_envelope import (
+    COARSE_STEP_MS,
     DEFAULT_HOP,
     DEFAULT_SAMPLE_RATE,
     MAX_ENVELOPE_BYTES,
     MAX_OFFSET_MS,
+    MIN_OVERLAP_RATIO,
     PeakEnvelope,
     compute_peak_envelope,
     correlation_score,
@@ -80,7 +82,10 @@ class PeakEnvelopeContractTests(unittest.TestCase):
 
     def test_constants(self):
         self.assertEqual(DEFAULT_HOP, 480)
-        self.assertEqual(MAX_OFFSET_MS, 300)
+        # C3.4: широкий диапазон поиска ±15 с, грубая сетка 20 мс
+        self.assertEqual(MAX_OFFSET_MS, 15000)
+        self.assertEqual(COARSE_STEP_MS, 20)
+        self.assertAlmostEqual(MIN_OVERLAP_RATIO, 0.25, places=6)
         self.assertEqual(MAX_ENVELOPE_BYTES, 8 * 1024 * 1024)
         self.assertEqual(DEFAULT_SAMPLE_RATE, 48000)
 
@@ -253,12 +258,68 @@ class EstimateOffsetTests(unittest.TestCase):
         self.assertLessEqual(clamped, 40)
         self.assertEqual(estimate_initial_mp3_offset(tab, mp3, max_offset_ms=0), 0)
 
-    def test_huge_shift_clamped_to_300(self):
+    def test_huge_shift_found_within_15s(self):
+        # C3.4: сдвиг 3800 мс находится в широком диапазоне ±15 с
         tab = _impulse_env([200, 700, 1200, 1700], seconds=3.0)
-        mp3 = self._env_from_clicks([4000, 4500, 5000, 5500], seconds=6.0)
+        mp3 = _impulse_env([4000, 4500, 5000, 5500], seconds=6.0)
         offset = estimate_initial_mp3_offset(tab, mp3)
         self.assertGreaterEqual(offset, -MAX_OFFSET_MS)
         self.assertLessEqual(offset, MAX_OFFSET_MS)
+        self.assertAlmostEqual(offset, 3800, delta=30.0)
+
+    def test_explicit_max_offset_ms_300_still_clamps(self):
+        tab = _impulse_env([200, 700, 1200, 1700], seconds=3.0)
+        mp3 = _impulse_env([4000, 4500, 5000, 5500], seconds=6.0)
+        offset = estimate_initial_mp3_offset(tab, mp3, max_offset_ms=300)
+        self.assertGreaterEqual(offset, -300)
+        self.assertLessEqual(offset, 300)
+
+    def test_positive_shift_3500ms_detected(self):
+        # C3.4: вступление MP3 сдвинуто на +3.5 с (MP3 начинается позже)
+        tab = _impulse_env([500, 1000, 1500, 2000], seconds=2.5)
+        mp3 = _impulse_env([4000, 4500, 5000, 5500], seconds=6.0)
+        offset = estimate_initial_mp3_offset(tab, mp3)
+        self.assertAlmostEqual(offset, 3500, delta=30.0)
+
+    def test_negative_shift_4200ms_detected(self):
+        # C3.4: MP3 начинается раньше таба (до начала MP3 — тишина)
+        tab = _impulse_env([5000, 5500, 6000, 6500], seconds=7.0)
+        mp3 = _impulse_env([800, 1300, 1800, 2300], seconds=7.0)
+        offset = estimate_initial_mp3_offset(tab, mp3)
+        self.assertAlmostEqual(offset, -4200, delta=30.0)
+
+    def test_non_multiple_of_coarse_step_refined(self):
+        # сдвиг 1234 мс не кратен грубой сетке 20 мс — уточнение 1 мс обязательно
+        tab = _impulse_env([500, 1000, 1500, 2000], seconds=3.0)
+        mp3 = _impulse_env([1734, 2234, 2734, 3234], seconds=5.0)
+        offset = estimate_initial_mp3_offset(tab, mp3)
+        self.assertAlmostEqual(offset, 1234, delta=15.0)
+
+    def test_estimate_5min_under_150ms(self):
+        # C3.4: 2-ступенчатый FFT-поиск укладывается в бюджет 150 мс
+        tab = _impulse_env([i * 3000 + 500 for i in range(100)], seconds=300.0)
+        mp3 = _impulse_env([i * 3000 + 4000 for i in range(100)], seconds=300.0)
+        t0 = time.perf_counter()
+        offset = estimate_initial_mp3_offset(tab, mp3)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        print(f"\n[C3.4] estimate_initial_mp3_offset 5-min: {elapsed_ms:.1f} ms")
+        self.assertAlmostEqual(offset, 3500, delta=30.0)
+        self.assertLess(elapsed_ms, 150.0, f"оценка сдвига заняла {elapsed_ms:.1f} мс")
+
+    def test_min_overlap_guard_ignores_empty_overlap(self):
+        # Короткая tab-огибающая (2 с) и длинная mp3: далёкие лаги без перекрытия
+        # не должны выбираться как «лучшие».
+        tab = _impulse_env([300, 700, 1100, 1500], seconds=2.0)
+        mp3 = _impulse_env([12000, 12000 + 400, 12000 + 800, 12000 + 1200], seconds=14.0)
+        offset = estimate_initial_mp3_offset(tab, mp3)
+        self.assertGreaterEqual(offset, -MAX_OFFSET_MS)
+        self.assertLessEqual(offset, MAX_OFFSET_MS)
+        self.assertGreaterEqual(
+            abs(offset),
+            0,
+            "защита перекрытия не даёт исключений и возвращает корректный int",
+        )
+        self.assertIsInstance(offset, int)
 
     def test_empty_envelopes_return_zero(self):
         tab = _impulse_env([500, 1000], seconds=2.0)

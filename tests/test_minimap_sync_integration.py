@@ -171,7 +171,8 @@ class SyncEditingModeTests(MinimapSyncBase):
         self.assertEqual(self.sync_maps, [], "программная установка карты молчит")
 
         overlay = self.minimap.sync_overlay
-        QTest.mouseClick(overlay, Qt.LeftButton, pos=QPoint(200, 48))  # C3.1: линия Tab при 96 px
+        # C3.4: якорь Tab лежит в центре дорожки пиков Tab (высота 128 px)
+        QTest.mouseClick(overlay, Qt.LeftButton, pos=QPoint(200, overlay._y_tab))
         self.assertEqual(len(self.sync_maps), 1, "мини-карта реэмитит sync_map_changed")
         self.assertIsInstance(self.sync_maps[0], SyncMap)
         self.assertEqual(len(self.sync_maps[0].points), 1)
@@ -238,6 +239,7 @@ class _SyncHost:
     _on_minimap_sync_map_changed = MainWindow._on_minimap_sync_map_changed
     _on_toggle_sync_edit_mode = MainWindow._on_toggle_sync_edit_mode
     _set_sync_edit_mode = MainWindow._set_sync_edit_mode
+    _sync_panel_sync_checkbox = MainWindow._sync_panel_sync_checkbox
     _on_reset_sync_points = MainWindow._on_reset_sync_points
     _sync_sync_banner = MainWindow._sync_sync_banner
     _sync_minimap_zoom_controls = MainWindow._sync_minimap_zoom_controls
@@ -264,7 +266,8 @@ class SyncModeWiringTests(unittest.TestCase):
         self.assertIn("Точек синхронизации: 2", text, "счётчик точек в статус-баре")
         self.assertNotIn("ЛКМ", text, "C3.1: подсказка больше не дублируется в статус-баре")
         self.assertTrue(host.sync_banner.isVisible(), "C3.1: крупный баннер показан")
-        self.assertIn("ЛКМ", host.sync_banner_lbl.text(), "подсказка управления — в баннере")
+        # C3.4: в баннере — пошаговая подсказка sync_steps
+        self.assertIn("Авто-подгон", host.sync_banner_lbl.text(), "шаги синхронизации — в баннере")
 
         host._set_sync_edit_mode(False)
         self.assertFalse(host.sync_edit_mode)
@@ -340,7 +343,8 @@ class SyncI18nTests(unittest.TestCase):
         # C3.1: подсказка переехала в крупный баннер, в статус-баре — только счётчик
         self.assertIn("sync_points_count", mix_src)
         self.assertNotIn("sync_mode_hint", mix_src)
-        self.assertIn("sync_mode_hint", inspect.getsource(MainWindow._sync_sync_banner))
+        # C3.4: в баннере — пошаговая подсказка sync_steps
+        self.assertIn("sync_steps", inspect.getsource(MainWindow._sync_sync_banner))
         self.assertIn(
             "set_sync_editing_enabled",
             inspect.getsource(MainWindow._set_sync_edit_mode),

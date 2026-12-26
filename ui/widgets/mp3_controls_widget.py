@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QFileDialog,
     QHBoxLayout,
     QLabel,
@@ -53,6 +54,11 @@ class Mp3ControlsWidget(QWidget):
     mp3_load_requested = Signal(str)
     mp3_remove_requested = Signal()
     balance_changed = Signal(float, float)
+    # C3.4: прямые действия синхронизации (без закапывания в подменю)
+    sync_toggle_requested = Signal(bool)
+    sync_auto_align_requested = Signal()
+    sync_reset_requested = Signal()
+    sync_check_requested = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -110,8 +116,39 @@ class Mp3ControlsWidget(QWidget):
         row2.addWidget(self.lbl_mp3)
         root.addLayout(row2)
 
+        # C3.4: прямые действия синхронизации MP3
+        row3 = QHBoxLayout()
+        row3.setSpacing(6)
+        self.chk_sync = QCheckBox()
+        self.chk_sync.setFocusPolicy(Qt.NoFocus)
+        self.chk_sync.toggled.connect(self._on_sync_toggled)
+        row3.addWidget(self.chk_sync)
+        row3.addStretch(1)
+        self.btn_auto_align = QPushButton()
+        self.btn_auto_align.setFocusPolicy(Qt.NoFocus)
+        self.btn_auto_align.setIcon(icon("target", "#10b981", 14))
+        self.btn_auto_align.clicked.connect(lambda _=False: self.sync_auto_align_requested.emit())
+        row3.addWidget(self.btn_auto_align)
+        root.addLayout(row3)
+
+        row4 = QHBoxLayout()
+        row4.setSpacing(6)
+        self.btn_reset_sync = QPushButton()
+        self.btn_reset_sync.setFocusPolicy(Qt.NoFocus)
+        self.btn_reset_sync.setIcon(icon("rotate-ccw", "#f5eee6", 14))
+        self.btn_reset_sync.clicked.connect(lambda _=False: self.sync_reset_requested.emit())
+        row4.addWidget(self.btn_reset_sync)
+        row4.addStretch(1)
+        self.btn_check_junction = QPushButton()
+        self.btn_check_junction.setFocusPolicy(Qt.NoFocus)
+        self.btn_check_junction.setIcon(icon("play", "#10b981", 14))
+        self.btn_check_junction.clicked.connect(lambda _=False: self.sync_check_requested.emit())
+        row4.addWidget(self.btn_check_junction)
+        root.addLayout(row4)
+
         self.set_language("ru")
         self.set_no_mp3()
+        self.set_sync_available(False)
 
     # --- Локализация ---
 
@@ -130,7 +167,71 @@ class Mp3ControlsWidget(QWidget):
         self.balance_slider.setToolTip(
             self._tr("mp3_menu_title", "MP3 / оригинал", "MP3 / original")
         )
+        # C3.4: подписи и подсказки кнопок синхронизации
+        self.chk_sync.setText(self._tr("mp3_sync_btn", "Синхронизация", "Sync"))
+        self.chk_sync.setToolTip(
+            self._tr(
+                "sync_menu_toggle",
+                "Редактировать точки синхронизации",
+                "Edit sync points",
+            )
+        )
+        self.btn_auto_align.setText(self._tr("mp3_auto_fit_btn", "Авто-подгон", "Auto-fit"))
+        self.btn_auto_align.setToolTip(
+            self._tr(
+                "sync_auto_offset_hint",
+                "Найти сдвиг по пикам атак (±15 с)",
+                "Align by attack peaks (±15 s)",
+            )
+        )
+        self.btn_reset_sync.setText(
+            self._tr("mp3_sync_reset_btn", "Сброс точек", "Reset points")
+        )
+        self.btn_reset_sync.setToolTip(
+            self._tr(
+                "sync_menu_reset",
+                "Сбросить точки синхронизации",
+                "Reset sync points",
+            )
+        )
+        self.btn_check_junction.setText(
+            self._tr("mp3_check_junction_btn", "Проверить стык", "Check junction")
+        )
+        self.btn_check_junction.setToolTip(
+            self._tr(
+                "mp3_check_junction_btn",
+                "Проверить стык",
+                "Check junction",
+            )
+        )
         self._refresh_status()
+
+    # --- C3.4: прямые кнопки синхронизации MP3 ---
+
+    def is_sync_checked(self) -> bool:
+        """True, если включён флажок «Синхронизация»."""
+        return bool(self.chk_sync.isChecked())
+
+    def set_sync_checked(self, checked: bool) -> None:
+        """Программная установка флажка «Синхронизация» без эмита сигнала."""
+        value = bool(checked)
+        if bool(self.chk_sync.isChecked()) == value:
+            return
+        self.chk_sync.blockSignals(True)
+        try:
+            self.chk_sync.setChecked(value)
+        finally:
+            self.chk_sync.blockSignals(False)
+
+    def set_sync_available(self, available: bool) -> None:
+        """Кнопки действий синхронизации доступны только при привязанном MP3."""
+        enabled = bool(available)
+        self.btn_auto_align.setEnabled(enabled)
+        self.btn_reset_sync.setEnabled(enabled)
+        self.btn_check_junction.setEnabled(enabled)
+
+    def _on_sync_toggled(self, checked: bool) -> None:
+        self.sync_toggle_requested.emit(bool(checked))
 
     # --- Статус ---
 

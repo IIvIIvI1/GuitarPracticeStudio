@@ -386,6 +386,8 @@ class MainWindow(QMainWindow):
         self.mp3_offset_ms: int = 0
         # C2: режим редактирования опорных точек синхронизации (сессионный флаг)
         self.sync_edit_mode: bool = False
+        # C3.4: последняя отпущенная точка синхронизации (для «Проверить стык»)
+        self._last_sync_point_index: int = -1
         # C3: транспонирование ±6 полутонов (только звук, Song и табы не меняются)
         self.pitch_semitones: int = 0
 
@@ -760,6 +762,8 @@ class MainWindow(QMainWindow):
         self.minimap.sync_map_changed.connect(self._on_minimap_sync_map_changed)
         self.minimap.zoom_changed.connect(self._on_minimap_zoom_changed)
         self.minimap.view_changed.connect(self._on_minimap_view_changed)
+        # C3.4: отпустили точку синхронизации — можно сразу проверить стык
+        self.minimap.sync_overlay.point_released.connect(self._on_sync_point_released)
 
         self.minimap_zoom = MinimapZoomBar()
         self.minimap_zoom.setMinimumHeight(96)
@@ -816,6 +820,17 @@ class MainWindow(QMainWindow):
         self.mixer_panel.mp3_panel.mp3_load_requested.connect(self._on_mp3_load_requested)
         self.mixer_panel.mp3_panel.mp3_remove_requested.connect(self._on_mp3_remove_requested)
         self.mixer_panel.mp3_panel.balance_changed.connect(self._on_mp3_balance_changed)
+        # C3.4: прямые кнопки синхронизации в панели MP3
+        self.mixer_panel.mp3_panel.sync_toggle_requested.connect(self._on_sync_toggle_ui)
+        self.mixer_panel.mp3_panel.sync_auto_align_requested.connect(
+            lambda: self._on_auto_align_mp3()
+        )
+        self.mixer_panel.mp3_panel.sync_reset_requested.connect(
+            lambda: self._on_reset_sync_points()
+        )
+        self.mixer_panel.mp3_panel.sync_check_requested.connect(
+            lambda: self._on_check_sync_junction()
+        )
         # C3: транспонирование ±6 полутонов
         self.mixer_panel.pitch_panel.pitch_changed.connect(self._on_pitch_changed)
         main_lay.addWidget(self.mixer_panel)
@@ -1487,8 +1502,8 @@ class MainWindow(QMainWindow):
         a_auto_offset.setToolTip(
             self._safe_tr(
                 "sync_auto_offset_hint",
-                "Найти сдвиг по пикам атак (±300 мс)",
-                "Align by attack peaks (±300 ms)",
+                "Найти сдвиг по пикам атак (±15 с)",
+                "Align by attack peaks (±15 s)",
             )
         )
         a_auto_offset.triggered.connect(lambda _=False: self._on_auto_align_mp3())
@@ -1655,6 +1670,9 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
         self.mixer_panel.mp3_panel.set_no_mp3()
+        # C3.4: без MP3 кнопки синхронизации недоступны
+        self.mixer_panel.mp3_panel.set_sync_available(False)
+        self._last_sync_point_index = -1
         # C2: без MP3 редактор точек синхронизации неактуален
         self._set_sync_edit_mode(False)
         self.minimap.set_sync_map(SyncMap())
@@ -1676,6 +1694,8 @@ class MainWindow(QMainWindow):
 
     def _on_mp3_ready_ui(self, duration_sec: float) -> None:
         self.mixer_panel.mp3_panel.set_ready(duration_sec)
+        # C3.4: MP3 готов — кнопки синхронизации доступны
+        self.mixer_panel.mp3_panel.set_sync_available(True)
         if self.transport is not None:
             try:
                 self.mp3_offset_ms = int(self.transport.mp3_offset_ms)
@@ -1685,6 +1705,7 @@ class MainWindow(QMainWindow):
 
     def _on_mp3_error_ui(self, payload: str) -> None:
         self.mixer_panel.mp3_panel.set_error(payload)
+        self.mixer_panel.mp3_panel.set_sync_available(False)
 
     def _set_mp3_offset(self, ms: int) -> None:
         self.mp3_offset_ms = int(ms)
@@ -1779,6 +1800,7 @@ class MainWindow(QMainWindow):
             if t is None or not getattr(t, "mp3_available", False):
                 self.sync_edit_mode = False
                 self.minimap.set_sync_editing_enabled(False)
+                self._sync_panel_sync_checkbox(False)
                 self.warn_lbl.setText(
                     self._safe_tr("sync_need_mp3", "Сначала привяжите MP3", "Attach an MP3 first")
                 )
@@ -1787,14 +1809,34 @@ class MainWindow(QMainWindow):
                 self._update_mix_summary()
                 return
         self.sync_edit_mode = enabled
+        self._sync_panel_sync_checkbox(enabled)
         self.minimap.set_sync_editing_enabled(enabled)
         if enabled:
             self._sync_sync_overlay_from_transport()
             update_tab_env = getattr(self, "_update_tab_peak_envelope", None)
             if callable(update_tab_env):
                 update_tab_env()
+            sync_peaks = getattr(self, "_sync_peaks_to_minimap", None)
+            if callable(sync_peaks):
+                sync_peaks()
         self._sync_minimap_zoom_controls()
         self._update_mix_summary()
+
+    def _sync_panel_sync_checkbox(self, checked: bool) -> None:
+        """C3.4: держит чекбокс «Синхронизация» в панели MP3 в актуальном состоянии."""
+        panel = getattr(getattr(self, "mixer_panel", None), "mp3_panel", None)
+        if panel is None:
+            return
+        setter = getattr(panel, "set_sync_checked", None)
+        if callable(setter):
+            try:
+                setter(bool(checked))
+            except Exception:
+                pass
+
+    def _on_sync_toggle_ui(self, checked: bool) -> None:
+        """C3.4: чекбокс «Синхронизация» в панели MP3."""
+        self._set_sync_edit_mode(bool(checked))
 
     def _on_reset_sync_points(self) -> None:
         """Сброс всех опорных точек (карта снова identity)."""
@@ -1804,6 +1846,7 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
         self.minimap.set_sync_map(SyncMap())
+        self._last_sync_point_index = -1
         self._update_mix_summary()
 
     # --- C3.3: пики Tab/MP3 на мини-карте и авто-оценка сдвига MP3 ---
@@ -1875,8 +1918,8 @@ class MainWindow(QMainWindow):
             self.warn_lbl.setText(
                 self._safe_tr(
                     "sync_auto_offset_hint",
-                    "Найти сдвиг по пикам атак (±300 мс)",
-                    "Align by attack peaks (±300 ms)",
+                    "Найти сдвиг по пикам атак (±15 с)",
+                    "Align by attack peaks (±15 s)",
                 )
             )
             self.warn_banner.setVisible(True)
@@ -1904,6 +1947,70 @@ class MainWindow(QMainWindow):
         self._sync_peaks_to_minimap()
         self._update_mix_summary()
 
+    # --- C3.4: мгновенная проверка стыка на слух ---
+
+    def _sync_point_tooltip_text(self, index: int) -> str:
+        """Подпись точки «Такт N (мм:сс.д) ↔ MP3 мм:сс.д» из overlay (без падений)."""
+        try:
+            return str(self.minimap.sync_overlay.point_tooltip(int(index)))
+        except Exception:
+            return ""
+
+    def _on_sync_point_released(self, index: int) -> None:
+        """C3.4: точку отпустили — подпись в pos_lbl; при игре сразу перескакиваем."""
+        try:
+            idx = int(index)
+        except (TypeError, ValueError):
+            return
+        try:
+            points = list(self.minimap.sync_overlay.sync_map.points)
+        except Exception:
+            points = []
+        if not (0 <= idx < len(points)):
+            return
+        self._last_sync_point_index = idx
+        text = self._sync_point_tooltip_text(idx)
+        if text:
+            self.pos_lbl.setText(text)
+        t = self.transport
+        if t is not None and getattr(t, "is_playing", False):
+            try:
+                t.seek_to_sample(int(points[idx].tab_sample))
+            except Exception:
+                pass
+
+    def _on_check_sync_junction(self) -> None:
+        """C3.4: «Проверить стык» — запускаем/переводим игру на опорную точку."""
+        t = self.transport
+        if t is None or not getattr(t, "mp3_available", False):
+            self.warn_lbl.setText(
+                self._safe_tr("sync_need_mp3", "Сначала привяжите MP3", "Attach an MP3 first")
+            )
+            self.warn_banner.setVisible(True)
+            return
+        try:
+            points = list(self.minimap.sync_overlay.sync_map.points)
+        except Exception:
+            points = []
+        idx = int(getattr(self, "_last_sync_point_index", -1) or -1)
+        if not (0 <= idx < len(points)):
+            idx = 0 if points else -1
+        sample = int(points[idx].tab_sample) if idx >= 0 else 0
+        try:
+            t.seek_to_sample(sample)
+        except Exception:
+            pass
+        if not getattr(t, "is_playing", False):
+            try:
+                t.play()
+            except Exception:
+                pass
+        if idx >= 0:
+            text = self._sync_point_tooltip_text(idx)
+            if text:
+                self.pos_lbl.setText(text)
+        self._update_mix_summary()
+
     # --- C3.1: крупный баннер-подсказка и зум мини-карты ---
 
     def _sync_sync_banner(self) -> None:
@@ -1915,14 +2022,17 @@ class MainWindow(QMainWindow):
             banner.setVisible(False)
             return
         prefix = self._safe_tr("sync_banner_prefix", "Синхронизация", "Sync")
-        hint = self._safe_tr(
-            "sync_mode_hint",
-            "Синхронизация: ЛКМ — точка, тянуть — сдвиг, ПКМ — удалить, 2×ЛКМ — сброс",
-            "Sync: click — add point, drag — move, RMB — delete, double-click — reset",
+        # C3.4: понятные пошаговые подсказки вместо компактной строки
+        steps = self._safe_tr(
+            "sync_steps",
+            "1. Нажмите «Авто-подгон» или совместите 1-й такт с началом музыки. "
+            "2. При расхождении темпа поставьте точку на такте и подтяните волну MP3",
+            "1. Press “Auto-fit” or align bar 1 with the music start. "
+            "2. If the tempo drifts, place a point on the bar and drag the MP3 wave",
         )
         lbl = getattr(self, "sync_banner_lbl", None)
         if lbl is not None:
-            lbl.setText(f"{prefix}: {hint}")
+            lbl.setText(f"{prefix}: {steps}")
         banner.setVisible(True)
 
     def _sync_minimap_zoom_controls(self) -> None:
@@ -2624,6 +2734,16 @@ class MainWindow(QMainWindow):
             sections_to_minimap(song, tr_obj, self.segments, self.sample_starts),
             lang=self.lang,
         )
+        # C3.4: сетка тактов для рисок и подписей «Т.N»/«B.N» на мини-карте
+        measures = list(getattr(tr_obj, "measures", None) or [])
+        try:
+            self.minimap.set_measure_grid(
+                [int(m.start_sample) for m in measures],
+                [int(m.index) + 1 for m in measures],
+                sample_rate=int(getattr(song, "sample_rate", 48000) or 48000),
+            )
+        except Exception:
+            pass
         self.scrolltrack.set_string_labels(self._string_labels_for(tr_obj))
         if hasattr(self, "fretboard"):
             self.fretboard.set_tuning(tr_obj.tuning)

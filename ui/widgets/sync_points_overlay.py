@@ -25,10 +25,16 @@
 _rebuild_visuals() (resize/set_sync_map/set_song_duration/правка карты),
 в paintEvent — только чтение кэша и отрисовка (0 аллокаций Qt-объектов).
 Цвета — из палитры проекта: normal #10b981, hover #34d399, dragging #fbbf24.
+
+C3.4: подпись точки «Такт N (мм:сс.д) ↔ MP3 мм:сс.д» при наведении и
+перетаскивании (сетка тактов из minimap), якоря можно посадить на центры
+дорожек пиков (set_anchor_ys), сигнал point_released(int) — для мгновенной
+проверки стыка на слух из MainWindow.
 """
 
 from __future__ import annotations
 
+import bisect
 from dataclasses import dataclass
 
 from PySide6.QtCore import QPoint, QRect, Qt, Signal
@@ -36,6 +42,7 @@ from PySide6.QtGui import QBrush, QColor, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
 from core.sync_map import SyncMap, SyncPoint
+from ui.i18n import tr
 
 # Геометрия (согласована с ui/widgets/minimap_widget.py: CARD_PAD = 6)
 PAD_X = 6.0
@@ -46,6 +53,44 @@ HIT_TOLERANCE = 10
 
 ANCHOR_TAB = "tab"
 ANCHOR_MP3 = "mp3"
+
+
+def format_mmss_d(sample: int, sample_rate: int = 48000) -> str:
+    """C3.4: сэмплы -> «мм:сс.д» (десятые доли секунды), например 01:23.4."""
+    try:
+        sr = max(1, int(sample_rate or 48000))
+        value = max(0, int(sample or 0))
+    except (TypeError, ValueError):
+        return "00:00.0"
+    tenths_total = int(round(float(value) * 10.0 / float(sr)))
+    tenths = tenths_total % 10
+    total_sec = tenths_total // 10
+    minutes = total_sec // 60
+    seconds = total_sec % 60
+    return f"{minutes:02d}:{seconds:02d}.{tenths}"
+
+
+def measure_number_at(measure_starts, measure_numbers, sample) -> int | None:
+    """C3.4: номер такта (1-based) для позиции sample или None.
+
+    measure_starts — отсортированные начала тактов в сэмплах;
+    measure_numbers — параллельные номера (пусто -> 1..N).
+    """
+    if not measure_starts:
+        return None
+    try:
+        value = int(sample)
+    except (TypeError, ValueError):
+        return None
+    idx = bisect.bisect_right(measure_starts, value) - 1
+    if idx < 0:
+        return None
+    if measure_numbers and idx < len(measure_numbers):
+        try:
+            return int(measure_numbers[idx])
+        except (TypeError, ValueError):
+            return None
+    return int(idx) + 1
 
 
 @dataclass
@@ -67,6 +112,7 @@ class SyncPointsOverlay(QWidget):
 
     sync_map_changed = Signal(object)  # SyncMap
     point_hovered = Signal(int)        # индекс точки под курсором или -1
+    point_released = Signal(int)       # C3.4: точка отпущена (индекс) — проверка стыка
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -83,6 +129,13 @@ class SyncPointsOverlay(QWidget):
         self._view_span: int = 0
         self._y_tab: int = LINE_TAB_Y
         self._y_mp3: int = LINE_MP3_Y
+        # C3.4: якоря на дорожках пиков (0 -> расчёт по высоте) и сетка тактов
+        self._anchor_tab_y: int = 0
+        self._anchor_mp3_y: int = 0
+        self._measure_starts: list[int] = []
+        self._measure_numbers: list[int] = []
+        self._sample_rate: int = 48000
+        self._lang: str = "ru"
 
         # Кэш геометрии (только чтение в paintEvent)
         self._visuals: list[PointVisual] = []
@@ -178,6 +231,89 @@ class SyncPointsOverlay(QWidget):
         self._rebuild_visuals()
         self.update()
 
+    # --- C3.4: якоря на дорожках пиков, сетка тактов, подпись точки ---
+
+    def set_anchor_ys(self, y_tab: int, y_mp3: int) -> None:
+        """C3.4: посадить якоря Tab/MP3 на центры дорожек пиков (0, 0 -> по высоте)."""
+        try:
+            yt = int(y_tab)
+            ym = int(y_mp3)
+        except (TypeError, ValueError):
+            yt, ym = 0, 0
+        if yt <= 0 or ym <= 0:
+            yt, ym = 0, 0
+        if yt == self._anchor_tab_y and ym == self._anchor_mp3_y:
+            return
+        self._anchor_tab_y = yt
+        self._anchor_mp3_y = ym
+        self._rebuild_visuals()
+        self.update()
+
+    def set_measure_grid(self, measure_starts, measure_numbers=None, sample_rate: int = 48000) -> None:
+        """C3.4: начала тактов (сэмплы) и их номера для подписи «Такт N»."""
+        raw_num = list(measure_numbers or [])
+        pairs = []
+        for i, value in enumerate(list(measure_starts or [])):
+            try:
+                start = int(value)
+            except (TypeError, ValueError):
+                continue
+            if start < 0:
+                continue
+            number = None
+            if i < len(raw_num):
+                try:
+                    number = int(raw_num[i])
+                except (TypeError, ValueError):
+                    number = None
+            pairs.append((start, number))
+        pairs.sort(key=lambda pair: pair[0])
+        starts: list[int] = []
+        numbers: list[int] = []
+        for start, number in pairs:
+            starts.append(start)
+            numbers.append(int(number) if number is not None else len(starts))
+        self._measure_starts = starts
+        self._measure_numbers = numbers
+        try:
+            self._sample_rate = max(1, int(sample_rate or 48000))
+        except (TypeError, ValueError):
+            self._sample_rate = 48000
+        self._refresh_tooltip(self._hover_index)
+
+    def set_language(self, lang) -> None:
+        """C3.4: язык подписи точки (ru/en)."""
+        self._lang = "en" if str(lang or "").strip().lower().startswith("en") else "ru"
+        self._refresh_tooltip(self._hover_index)
+
+    def point_tooltip(self, index: int) -> str:
+        """C3.4: подпись точки «Такт N (мм:сс.д) ↔ MP3 мм:сс.д» (ru/en)."""
+        try:
+            i = int(index)
+        except (TypeError, ValueError):
+            return ""
+        points = self._sync_map.points
+        if not (0 <= i < len(points)):
+            return ""
+        p = points[i]
+        bar = measure_number_at(self._measure_starts, self._measure_numbers, p.tab_sample)
+        bar_txt = str(bar) if bar is not None else "—"
+        tab_txt = format_mmss_d(p.tab_sample, self._sample_rate)
+        mp3_txt = format_mmss_d(p.mp3_sample, self._sample_rate)
+        tpl = tr(self._lang, "sync_point_tooltip")
+        if not tpl or tpl == "sync_point_tooltip" or tpl.startswith("sync_point_tooltip"):
+            tpl = "Такт {0} ({1}) ↔ MP3 {2}" if self._lang == "ru" else "Bar {0} ({1}) ↔ MP3 {2}"
+        try:
+            return tpl.format(bar_txt, tab_txt, mp3_txt)
+        except Exception:
+            return f"{bar_txt} ({tab_txt}) ↔ MP3 {mp3_txt}"
+
+    def _refresh_tooltip(self, index: int) -> None:
+        if 0 <= int(index) < len(self._sync_map.points):
+            self.setToolTip(self.point_tooltip(index))
+        else:
+            self.setToolTip("")
+
     def _view_bounds(self, total: int) -> tuple:
         """(start, span) видимого окна оси total; (0, 0) = весь диапазон."""
         if total <= 0 or self._view_span <= 0 or self._view_span >= total:
@@ -234,9 +370,14 @@ class SyncPointsOverlay(QWidget):
         self._line_x0 = int(round(PAD_X))
         self._line_x1 = int(round(PAD_X + inner_w))
         # C3.1: линии Tab/MP3 масштабируются по высоте (48 px -> 24/36, 96 px -> 48/72)
+        # C3.4: в режиме синхронизации minimap задаёт центры дорожек пиков
         h = int(self.height() or 48)
-        self._y_tab = max(LINE_TAB_Y, int(round(h * 0.5)))
-        self._y_mp3 = max(LINE_MP3_Y, int(round(h * 0.75)))
+        if self._anchor_tab_y > 0 and self._anchor_mp3_y > 0:
+            self._y_tab = int(self._anchor_tab_y)
+            self._y_mp3 = int(self._anchor_mp3_y)
+        else:
+            self._y_tab = max(LINE_TAB_Y, int(round(h * 0.5)))
+            self._y_mp3 = max(LINE_MP3_Y, int(round(h * 0.75)))
         tab_start, tab_span = self._view_bounds(self._tab_total)
         mp3_start, mp3_span = self._mp3_view_bounds()
         visuals: list[PointVisual] = []
@@ -284,6 +425,7 @@ class SyncPointsOverlay(QWidget):
         self._drag_anchor = ""
         self._dragging = False
         self._drag_moved = False
+        self.setToolTip("")
 
     # --- Hit-test ---
 
@@ -423,6 +565,7 @@ class SyncPointsOverlay(QWidget):
             self._drag_moved = False
             self._hover_index = idx
             self._hover_anchor = anchor
+            self._refresh_tooltip(idx)
             self.update()
             return
 
@@ -432,6 +575,7 @@ class SyncPointsOverlay(QWidget):
             self._drag_anchor = ANCHOR_TAB
             self._dragging = True
             self._drag_moved = False
+            self._refresh_tooltip(self._drag_index)
             self.update()
 
     def mouseMoveEvent(self, event):
@@ -443,12 +587,15 @@ class SyncPointsOverlay(QWidget):
             else:
                 if self._move_point(self._drag_index, x):
                     self._drag_moved = True
+            # C3.4: подпись обновляется прямо во время перетаскивания
+            self._refresh_tooltip(self._drag_index)
             return
 
         idx, anchor = self._hit_anchor(self._point(event))
         if idx != self._hover_index or anchor != self._hover_anchor:
             self._hover_index = idx
             self._hover_anchor = anchor
+            self._refresh_tooltip(idx)
             try:
                 self.point_hovered.emit(int(idx))
             except Exception:
@@ -460,14 +607,21 @@ class SyncPointsOverlay(QWidget):
             return
         if self._drag_index < 0:
             return
+        index = int(self._drag_index)
         moved = self._drag_moved
         self._drag_index = -1
         self._drag_anchor = ""
         self._dragging = False
         self._drag_moved = False
+        self._refresh_tooltip(index)
         self.update()
         if moved:
             self._emit_map_changed()
+        # C3.4: точка отпущена — MainWindow может сразу проверить стык на слух
+        try:
+            self.point_released.emit(index)
+        except Exception:
+            pass
 
     def mouseDoubleClickEvent(self, event):
         if event.button() != Qt.LeftButton:

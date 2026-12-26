@@ -7,8 +7,11 @@
     дорожки (аккорды получают повышенный вес).
 
 По двум огибающим estimate_initial_mp3_offset(...) находит начальный сдвиг
-mp3_offset_ms быстрой кросс-корреляцией (грубо по hop-сетке, затем уточнение
-с шагом step_ms). ЗНАК: положительный сдвиг = пропустить начало MP3
+mp3_offset_ms быстрой двухступенчатой кросс-корреляцией: грубо по сетке
+COARSE_STEP_MS (20 мс) через FFT за один проход, затем уточнение с шагом
+step_ms (1 мс) в окне ±(COARSE_STEP_MS + 1). Диапазон по умолчанию ±15 с
+(C3.4): вступления MP3 часто сдвинуты на 1–10 секунд.
+ЗНАК: положительный сдвиг = пропустить начало MP3
 (MP3 «начинается раньше»), как в Transport: aligned[t] = raw[tab_to_mp3(t + offset)].
 
 Ограничения и бюджет:
@@ -28,8 +31,11 @@ import numpy as np
 DEFAULT_SAMPLE_RATE = 48000
 DEFAULT_HOP = 480        # 10 мс при 48 кГц
 DEFAULT_WINDOW = 1024    # окно огибающей (≈21 мс)
-MAX_OFFSET_MS = 300
+MAX_OFFSET_MS = 15000     # C3.4: широкий поиск начального сдвига MP3 (±15 с)
 MIN_OFFSET_MS = -MAX_OFFSET_MS
+COARSE_STEP_MS = 20       # C3.4: грубая сетка поиска (20 мс -> 1 мс)
+MIN_OVERLAP_RATIO = 0.25  # C3.4: минимальное перекрытие огибающих (доля короткой)
+MIN_OVERLAP_BINS = 5      # C3.4: минимальное перекрытие в бинах сетки
 MAX_ENVELOPE_BYTES = 8 * 1024 * 1024
 CHUNK_FRAMES = 1048576   # ~21.8 с при 48 кГц: временный буфер только для хвоста ≤ 8 МБ
 
@@ -296,20 +302,88 @@ def tab_onsets_from_segments(
 # --- Оценка начального сдвига mp3_offset_ms ---
 
 
-def _dense_activity(env: PeakEnvelope, grid_hop: int) -> np.ndarray:
-    """Плотный массив активности на сетке grid_hop сэмплов (для кросс-корреляции)."""
-    grid_hop = max(1, int(grid_hop))
-    if env is None or env.is_empty:
-        return np.zeros(0, dtype=np.float32)
-    dur = int(env.duration_samples or 0)
-    peak_last = int(env.peaks[-1]) + max(1, int(env.hop or DEFAULT_HOP))
-    dur = max(dur, peak_last)
-    n_bins = int((dur + grid_hop - 1) // grid_hop)
-    dense = np.zeros(max(1, n_bins), dtype=np.float32)
-    idx = (env.peaks.astype(np.int64) // grid_hop).astype(np.int64)
-    np.clip(idx, 0, dense.size - 1, out=idx)
-    np.maximum.at(dense, idx, env.strengths.astype(np.float32, copy=False))
-    return dense
+def _next_pow2(n: int) -> int:
+    """Минимальная степень двойки >= n (размер FFT, C3.4)."""
+    size = 1
+    need = max(1, int(n))
+    while size < need:
+        size <<= 1
+    return size
+
+
+def _min_overlap_bins(n_a: int, n_b: int) -> int:
+    """C3.4: минимальное перекрытие (в бинах) для доверия корреляции.
+
+    Слишком маленькое перекрытие (большой сдвиг на короткой песне) даёт
+    случайные совпадения — такие лаги считаются нулевыми.
+    """
+    shorter = max(1, min(int(n_a), int(n_b)))
+    return max(MIN_OVERLAP_BINS, int(round(MIN_OVERLAP_RATIO * float(shorter))))
+
+
+def _best_lag_normalized(a: np.ndarray, b: np.ndarray, max_bins: int) -> tuple[int, float]:
+    """C3.4: лучший лаг и нормированная корреляция за один проход FFT (numpy).
+
+    Ищет lag в [-max_bins, +max_bins], максимизируя по перекрытию [lo, hi):
+        corr(lag) = sum a[t]*b[t+lag] / sqrt(sum a[t]^2 * sum b[t+lag]^2).
+    Числитель — irfft(conj(rfft(a)) * rfft(b)) (линейная кросс-корреляция),
+    знаменатель — префиксные суммы квадратов (cumsum). При перекрытии меньше
+    _min_overlap_bins(n_a, n_b) корреляция равна нулю. Только numpy.
+    """
+    n_a = int(a.size)
+    n_b = int(b.size)
+    if n_a == 0 or n_b == 0 or max_bins < 0:
+        return 0, 0.0
+    max_bins = int(max_bins)
+    need = _min_overlap_bins(n_a, n_b)
+
+    if min(n_a, n_b) < 4:
+        # Совсем короткие огибающие — прямой перебор без FFT
+        best_lag = 0
+        best_corr = -1.0
+        for lag in range(-max_bins, max_bins + 1):
+            lo, hi = _overlap_bounds(n_a, n_b, lag)
+            if hi - lo < need:
+                continue
+            corr = _corr_at_lag(a, b, lag)
+            if corr > best_corr:
+                best_corr = corr
+                best_lag = lag
+        return int(best_lag), float(max(0.0, best_corr))
+
+    size = _next_pow2(n_a + n_b - 1)
+    fa = np.fft.rfft(np.asarray(a, dtype=np.float64), size)
+    fb = np.fft.rfft(np.asarray(b, dtype=np.float64), size)
+    # cross[k] = sum_t a[t] * b[t + k] (без циклического наложения благодаря padding)
+    cross = np.fft.irfft(np.conj(fa) * fb, size)
+
+    lags = np.arange(-max_bins, max_bins + 1, dtype=np.int64)
+    num = cross[lags % size]
+
+    pa = np.empty(n_a + 1, dtype=np.float64)
+    pa[0] = 0.0
+    np.cumsum(np.square(np.asarray(a, dtype=np.float64)), out=pa[1:])
+    pb = np.empty(n_b + 1, dtype=np.float64)
+    pb[0] = 0.0
+    np.cumsum(np.square(np.asarray(b, dtype=np.float64)), out=pb[1:])
+
+    lo = np.maximum(0, -lags)
+    hi = np.minimum(n_a, n_b - lags)
+    overlap = hi - lo
+    lo_c = np.clip(lo, 0, n_a)
+    hi_c = np.clip(hi, 0, n_a)
+    ea = pa[hi_c] - pa[lo_c]
+    blo = np.clip(lo + lags, 0, n_b)
+    bhi = np.clip(hi + lags, 0, n_b)
+    eb = pb[bhi] - pb[blo]
+    den = np.sqrt(np.maximum(0.0, ea * eb))
+    valid = (overlap >= need) & (den > 1e-12)
+    corr = np.zeros_like(num)
+    np.divide(num, den, out=corr, where=valid)
+    np.clip(corr, 0.0, 1.0, out=corr)
+
+    idx = int(np.argmax(corr))
+    return int(lags[idx]), float(corr[idx])
 
 
 def _activity_ms(env: PeakEnvelope, step_ms: int) -> np.ndarray:
@@ -360,11 +434,14 @@ def estimate_initial_mp3_offset(
 ) -> int:
     """Оценка начального mp3_offset_ms по кросс-корреляции огибающих.
 
-    Возвращает сдвиг в мс в пределах [-max_offset_ms, +max_offset_ms].
+    C3.4: диапазон по умолчанию ±15 с — вступления MP3 часто сдвинуты на
+    1–10 секунд. Возвращает сдвиг в мс в пределах [-max_offset_ms, +max_offset_ms].
     Знак: положительный = пропустить начало MP3 (MP3 начинается раньше);
     совпадает с Transport: aligned[t] = raw[tab_to_mp3(t + offset)].
-    Поиск двухступенчатый: грубо по hop-сетке (10 мс), затем уточнение
-    с шагом step_ms (по умолчанию 1 мс) в окне ±1 бин вокруг лучшего лага.
+    Поиск двухступенчатый (бюджет < 150 мс на 5-минутной песне):
+      1) грубо по сетке COARSE_STEP_MS (20 мс) — FFT-корреляция за один проход;
+      2) точно с шагом step_ms (1 мс) в окне ±(COARSE_STEP_MS + 1) вокруг лага.
+    Перекрытие короче MIN_OVERLAP_RATIO от короткой огибающей не учитывается.
     """
     try:
         max_ms = int(max_offset_ms)
@@ -383,50 +460,46 @@ def estimate_initial_mp3_offset(
     if _is_cancelled(is_cancelled):
         return 0
 
-    sr = max(1, int(tab_env.sample_rate or DEFAULT_SAMPLE_RATE))
-    hop = max(1, min(int(tab_env.hop or DEFAULT_HOP), int(mp3_env.hop or DEFAULT_HOP)))
-    grid_ms = float(hop) * 1000.0 / float(sr)
-    max_bins = max(1, int(round(float(max_ms) / max(grid_ms, 1e-6))))
+    coarse_ms = max(COARSE_STEP_MS, step)
+    max_bins = max(1, int(round(float(max_ms) / float(coarse_ms))))
 
-    tab_dense = _dense_activity(tab_env, hop)
-    mp3_dense = _dense_activity(mp3_env, hop)
-    if tab_dense.size == 0 or mp3_dense.size == 0:
+    tab_coarse = _activity_ms(tab_env, coarse_ms)
+    mp3_coarse = _activity_ms(mp3_env, coarse_ms)
+    if tab_coarse.size == 0 or mp3_coarse.size == 0:
+        return 0
+    if _is_cancelled(is_cancelled):
         return 0
 
-    best_lag = 0
-    best_corr = -1.0
-    for lag in range(-max_bins, max_bins + 1):
-        if _is_cancelled(is_cancelled):
-            return 0
-        corr = _corr_at_lag(tab_dense, mp3_dense, lag)
-        if corr > best_corr:
-            best_corr = corr
-            best_lag = lag
+    best_lag, best_corr = _best_lag_normalized(tab_coarse, mp3_coarse, max_bins)
     if best_corr <= 0.0:
         return 0
 
-    # Уточнение на миллисекундной сетке в окне ±1 бин вокруг лучшего лага
-    center_ms = int(round(float(best_lag) * grid_ms))
-    half_window = int(round(grid_ms)) + 1
+    # Уточнение на сетке step_ms в окне ±(coarse_ms + 1) вокруг лучшего лага
+    center_ms = int(round(float(best_lag) * float(coarse_ms)))
+    half_window = int(coarse_ms) + 1
     lo_ms = max(-max_ms, center_ms - half_window)
     hi_ms = min(max_ms, center_ms + half_window)
 
     tab_ms_arr = _activity_ms(tab_env, step)
     mp3_ms_arr = _activity_ms(mp3_env, step)
+    result = center_ms
     if tab_ms_arr.size and mp3_ms_arr.size:
+        need = _min_overlap_bins(tab_ms_arr.size, mp3_ms_arr.size)
         best_ms = center_ms
         best_ms_corr = -1.0
         for cand_ms in range(lo_ms, hi_ms + 1, step):
             if _is_cancelled(is_cancelled):
                 return 0
             lag_bins = int(round(float(cand_ms) / float(step)))
+            lo_b, hi_b = _overlap_bounds(tab_ms_arr.size, mp3_ms_arr.size, lag_bins)
+            if hi_b - lo_b < need:
+                continue
             corr = _corr_at_lag(tab_ms_arr, mp3_ms_arr, lag_bins)
             if corr > best_ms_corr:
                 best_ms_corr = corr
                 best_ms = cand_ms
-        result = int(best_ms)
-    else:
-        result = int(center_ms)
+        if best_ms_corr >= 0.0:
+            result = int(best_ms)
     return max(-max_ms, min(max_ms, result))
 
 
