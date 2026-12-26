@@ -425,6 +425,9 @@ class MainWindow(QMainWindow):
         self._step_start_measure: int = 0
         self._pitch_hint_shown: bool = False
 
+        # B5.5: режим фокуса (F11 / Esc) — нижний док скрыт, виджеты не уничтожаются
+        self.focus_mode: bool = False
+
         self._scrub_dir: int = 0
         self._scrub_beat: float = 0.0
         self._scrub_last_t: float = 0.0
@@ -492,6 +495,11 @@ class MainWindow(QMainWindow):
         etype = event.type()
         if etype == QEvent.KeyPress:
             key = event.key()
+            # B5.5: F11 / Esc режима фокуса — раньше остальных горячих клавиш,
+            # при открытом меню/диалоге клавишу не перехватываем
+            if QApplication.activePopupWidget() is None and QApplication.activeModalWidget() is None:
+                if self._handle_focus_hotkey(key, event.isAutoRepeat()):
+                    return True
             if key == Qt.Key_Space and not event.isAutoRepeat():
                 if event.modifiers() & Qt.ShiftModifier:
                     self._on_step_play()
@@ -753,6 +761,7 @@ class MainWindow(QMainWindow):
         # ===== Нижний транспортный док (3 карточки) =====
         dock = QFrame()
         dock.setProperty("class", "Card")
+        self.bottom_dock = dock  # B5.5: hide()/show() без пересоздания layout
         dl = QHBoxLayout(dock)
         dl.setContentsMargins(10, 6, 10, 6)
         dl.setSpacing(10)
@@ -1003,6 +1012,19 @@ class MainWindow(QMainWindow):
                     else "Esc — pause · Space — play/stop · M — mark"
                 )
 
+    def _count_in_suffix(self) -> str:
+        """B5.4/B5.5: единая подпись отсчёта «· Отсчёт: N такт(а)» для статус-бара и статуса петли."""
+        if self.count_in_bars <= 0 or self.count_in_loop_mode == "off":
+            return ""
+        ci_fb = {
+            0: ("Отсчёт: Выкл", "Count-in: Off"),
+            1: ("Отсчёт: 1 такт", "Count-in: 1 bar"),
+            2: ("Отсчёт: 2 такта", "Count-in: 2 bars"),
+            4: ("Отсчёт: 4 такта", "Count-in: 4 bars"),
+        }
+        ci_ru, ci_en = ci_fb.get(self.count_in_bars, ("Отсчёт", "Count-in"))
+        return f" · {self._safe_tr(f'count_in_bars_{self.count_in_bars}', ci_ru, ci_en)}"
+
     def _update_mix_summary(self) -> None:
         L = self.lang
         mix_keys = ("mix_full", "mix_guide", "mix_minus")
@@ -1021,17 +1043,11 @@ class MainWindow(QMainWindow):
         idx_met = self.metro_mode_idx % 3
         mix_txt = self._safe_tr(mix_keys[idx_mix], mix_fb[idx_mix], mix_fb[idx_mix])
         met_txt = self._safe_tr(metro_keys[idx_met], met_fb[idx_met], met_fb[idx_met])
-        ci_txt = ""
-        if self.count_in_bars > 0 and self.count_in_loop_mode != "off":
-            ci_fb = {
-                0: ("Отсчёт: Выкл", "Count-in: Off"),
-                1: ("Отсчёт: 1 такт", "Count-in: 1 bar"),
-                2: ("Отсчёт: 2 такта", "Count-in: 2 bars"),
-                4: ("Отсчёт: 4 такта", "Count-in: 4 bars"),
-            }
-            ci_ru, ci_en = ci_fb.get(self.count_in_bars, ("Отсчёт", "Count-in"))
-            ci_txt = f" · {self._safe_tr(f'count_in_bars_{self.count_in_bars}', ci_ru, ci_en)}"
-        self.status_info_lbl.setText(f"{mix_txt} · {met_txt}{ci_txt}{lp_txt}{sync_txt}")
+        ci_txt = self._count_in_suffix()
+        focus_txt = ""
+        if self.focus_mode:
+            focus_txt = f" · {self._safe_tr('focus_hint', 'Фокус: F11/Esc — вернуть карточки', 'Focus: F11/Esc to restore panels')}"
+        self.status_info_lbl.setText(f"{mix_txt} · {met_txt}{ci_txt}{lp_txt}{sync_txt}{focus_txt}")
 
     # --- Главное меню ⋯ ---
 
@@ -1046,6 +1062,14 @@ class MainWindow(QMainWindow):
         a_guitar.setCheckable(True)
         a_guitar.setChecked(self.guitar_mode)
         a_guitar.triggered.connect(lambda checked: self.btn_guitar_mode.setChecked(checked))
+
+        a_focus = menu.addAction(
+            icon("maximize", "#10b981" if self.focus_mode else "#f5eee6", 16),
+            self._safe_tr("focus_mode", "Режим фокуса (F11)", "Focus Mode (F11)"),
+        )
+        a_focus.setCheckable(True)
+        a_focus.setChecked(self.focus_mode)
+        a_focus.triggered.connect(self._set_focus_mode)
 
         menu.addSeparator()
 
@@ -2212,8 +2236,9 @@ class MainWindow(QMainWindow):
             pass
 
         bar_w = "Bars" if self.lang == "en" else "Такты"
-        lead_txt = f" (+{self.lead_in_bars})" if self.lead_in_bars > 0 else ""
-        self.loop_status_lbl.setText(f"{bar_w} {self.loop_m_start + 1}–{self.loop_m_end + 1}{lead_txt}")
+        self.loop_status_lbl.setText(
+            f"{bar_w} {self.loop_m_start + 1}–{self.loop_m_end + 1}{self._count_in_suffix()}"
+        )
 
     def _on_minimap_loop_range(self, seg_a: int, seg_b: int) -> None:
         """B5.3: перетаскивание в теле мини-карты задаёт петлю A–B по тактам."""
@@ -2622,6 +2647,46 @@ class MainWindow(QMainWindow):
         if self.scrolltrack_b.isVisible():
             self.scrolltrack_b.repaint()
         self._sync_ui_timer()
+
+    # --- Режим фокуса (B5.5): скрыть нижний док, не уничтожая виджеты ---
+
+    def _handle_focus_hotkey(self, key: int, auto_repeat: bool) -> bool:
+        """B5.5: F11 — вход/выход режима фокуса; Esc — выход только из активного фокуса."""
+        if auto_repeat:
+            return False
+        if key == Qt.Key_F11:
+            self._toggle_focus_mode()
+            return True
+        if key == Qt.Key_Escape and self.focus_mode:
+            self._exit_focus_mode()
+            return True
+        return False
+
+    def _toggle_focus_mode(self) -> None:
+        self._set_focus_mode(not self.focus_mode)
+
+    def _exit_focus_mode(self) -> bool:
+        """Возвращает True, если режим фокуса был активен и выключен."""
+        if not self.focus_mode:
+            return False
+        self._set_focus_mode(False)
+        return True
+
+    def _set_focus_mode(self, enabled: bool) -> None:
+        """B5.5: нижний док скрывается/показывается через setVisible (= hide/show).
+
+        Виджеты и layout не пересоздаются, геометрия и состояние окна
+        (normal/maximized) не меняются — поэтому режим одинаково корректен
+        на 1366×768 и 1920×1080.
+        """
+        enabled = bool(enabled)
+        if enabled == self.focus_mode:
+            return
+        self.focus_mode = enabled
+        dock = getattr(self, "bottom_dock", None)
+        if dock is not None:
+            dock.setVisible(not enabled)
+        self._update_mix_summary()
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)

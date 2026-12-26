@@ -51,6 +51,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "count_in_loop_every": "Разгон на каждом круге",
         "count_in_loop_off": "Без отсчёта",
         "count_in_hud": "Отсчёт",
+        "focus_mode": "Режим фокуса (F11)",
+        "focus_hint": "Фокус: F11/Esc — вернуть карточки",
         "ready_hint": "Готов · Выделите фразу и сохраните упражнение",
     },
     "en": {
@@ -100,6 +102,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "count_in_loop_every": "Pre-roll on every pass",
         "count_in_loop_off": "No count-in",
         "count_in_hud": "Count-in",
+        "focus_mode": "Focus Mode (F11)",
+        "focus_hint": "Focus: F11/Esc to restore panels",
         "ready_hint": "Ready · Select a phrase with A–B and save as an exercise",
     },
 }
