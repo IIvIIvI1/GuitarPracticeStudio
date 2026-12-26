@@ -243,6 +243,7 @@ def build_song(raw: RawScore, sample_rate: int) -> Song:
                 channel_hint=r_tr.channel_hint,
                 measures=out_measures,
                 tuning=tuple(int(v) for v in (r_tr.tuning or ())),
+                capo=max(0, int(getattr(r_tr, "capo", 0) or 0)),
             )
         )
 
@@ -462,9 +463,12 @@ def _parse_gp345_to_raw(path: str) -> RawScore:
         is_perc = _detect_legacy_drums(tr, ch_num)
         strings = getattr(tr, "strings", []) or []
         tuning = [int(getattr(s, "value", 40) or 40) for s in strings] or list(STANDARD_TUNING)
-        capo = int(getattr(tr, "offset", 0) or 0)
+        # C3.2: legacy-каподастр из track.offset (.gp3/.gp4/.gp5/.gtp); у ударных не применяется
+        capo = max(0, int(getattr(tr, "offset", 0) or 0))
         role = _detect_instrument_role(t_name, is_perc, len(strings), gm_prog)
         is_perc = (role == "drums") or is_perc
+        if is_perc:
+            capo = 0
 
         if is_perc:
             prog = 0
@@ -910,6 +914,37 @@ def _gpif_track_tuning(tr_el: ET.Element | None) -> list[int]:
     return list(reversed(pitches))
 
 
+def _gpif_track_capo(tr_el: ET.Element | None) -> int:
+    """C3.2: GPIF-каподастр трека из <CapoFret> (GP6/GP7) или <Property name="CapoFret">.
+
+    Возвращает неотрицательное целое; 0 — каподастра нет.
+    """
+    if tr_el is None:
+        return 0
+    val = 0
+    for el in tr_el.iter():
+        if not isinstance(el.tag, str):
+            continue
+        tag_l = el.tag.lower()
+        if tag_l == "capofret":
+            try:
+                val = int(float((el.text or "0").strip().split()[0]))
+            except (ValueError, IndexError):
+                val = 0
+            break
+        if tag_l == "property" and (el.get("name") or "").strip().lower() in ("capofret", "capo"):
+            txt = (el.text or "").strip()
+            if not txt:
+                child = next(iter(el), None)
+                txt = (child.text or "").strip() if child is not None else ""
+            try:
+                val = int(float(txt.split()[0])) if txt else 0
+            except (ValueError, IndexError):
+                val = 0
+            break
+    return max(0, val)
+
+
 def _parse_gpx_gp_to_raw(path: str) -> RawScore:
     data_bytes: bytes | None = None
     xml_name = ""
@@ -1151,6 +1186,8 @@ def _parse_gpx_gp_to_raw(path: str) -> RawScore:
 
         role = _detect_instrument_role(t_name, is_perc_xml, num_strings, 25)
         is_perc = (role == "drums") or is_perc_xml
+        # C3.2: каподастр из <CapoFret> (у ударных не применяется)
+        capo = 0 if is_perc else _gpif_track_capo(tr_el)
 
         perc_by_id, perc_by_ev, perc_by_el = _parse_percussion_map(root, tr_el)
 
@@ -1372,6 +1409,7 @@ def _parse_gpx_gp_to_raw(path: str) -> RawScore:
                 channel_hint=9 if is_perc else (t_idx if t_idx < 9 else t_idx + 1),
                 is_percussion=is_perc,
                 tuning=tuning,
+                capo=capo,
                 measures_beats=measures_beats,
             )
         )

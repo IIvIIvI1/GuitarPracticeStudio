@@ -1050,6 +1050,7 @@ class MainWindow(QMainWindow):
         self._refresh_resume_button()
         self.minimap.set_language(self.lang)
         self.minimap_zoom.set_language(self.lang)
+        self.fretboard.set_language(self.lang)
         self.mixer_panel.mp3_panel.set_language(self.lang)
         self.mixer_panel.pitch_panel.set_language(self.lang)
         self._sync_minimap_loop_visuals()
@@ -2489,6 +2490,8 @@ class MainWindow(QMainWindow):
         self.scrolltrack.set_string_labels(self._string_labels_for(tr_obj))
         if hasattr(self, "fretboard"):
             self.fretboard.set_tuning(tr_obj.tuning)
+            # C3.2: отметка каподастра на грифе (0 = без каподастра)
+            self.fretboard.set_capo(int(getattr(tr_obj, "capo", 0) or 0))
         self.scrolltrack.set_window([
             (self.beat_offsets[i], s["pos"], s["duration"], s.get("tech", {}))
             for i, s in enumerate(self.segments)

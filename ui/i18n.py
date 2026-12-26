@@ -83,6 +83,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "sync_zoom_label": "Зум",
         "sync_zoom_hint": "Масштаб: 1x / 2x / 4x · колесо — прокрутка · 2×ЛКМ — 1x",
         "sync_banner_prefix": "Синхронизация",
+        # C3.2: каподастр (подпись на грифе)
+        "capo_badge": "Капо {0}",
         # C3: транспонирование (только звук, табы не меняются)
         "pitch_label": "Строй",
         "pitch_reset_btn": "Сброс строя на 0",
@@ -169,6 +171,8 @@ STRINGS: dict[str, dict[str, str]] = {
         "sync_zoom_label": "Zoom",
         "sync_zoom_hint": "Zoom: 1x / 2x / 4x · wheel — scroll · double-click — 1x",
         "sync_banner_prefix": "Sync",
+        # C3.2: capo badge on the fretboard
+        "capo_badge": "Capo {0}",
         # C3: transpose (audio only, tabs stay unchanged)
         "pitch_label": "Transpose",
         "pitch_reset_btn": "Reset transpose to 0",

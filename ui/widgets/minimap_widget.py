@@ -10,9 +10,10 @@ STRIP_TOP = 3.0
 STRIP_BOTTOM = 17.0   # базовая полоса для высоты 48 px (legacy-константа)
 BODY_TOP = 19.0       # базовое тело для высоты 48 px (legacy-константа)
 MIN_LABEL_W = 24.0
-WIDGET_HEIGHT = 96    # C3.1: 48 -> 96 px
-STRIP_H_REF = 24.0    # C3.1: высота полосы секций при 96 px
-ZOOM_LEVELS = (1, 2, 4)  # C3.1: горизонтальный зум в режиме синхронизации
+WIDGET_HEIGHT = 58        # C3.2: компактная высота в обычном режиме
+WIDGET_HEIGHT_SYNC = 96   # C3.2: раскрытие только в режиме редактирования синхронизации
+STRIP_H_REF = 24.0        # высота полосы секций при 96 px (масштабируется от высоты)
+ZOOM_LEVELS = (1, 2, 4)   # C3.1: горизонтальный зум в режиме синхронизации
 
 # Палитра секций: ключевые слова названия (ru + en) -> индекс цвета
 _SECTION_KEYWORDS = (
@@ -132,8 +133,9 @@ class MinimapWidget(QWidget):
 
         self._brush_err_hi = QBrush(QColor("#ef4444"))
         self._brush_err_mid = QBrush(QColor("#f59e0b"))
-        self._brush_done = QBrush(QColor("#3b9b7e"))
-        self._brush_future = QBrush(QColor("#3b312b"))
+        # C3.2: деликатная, менее контрастная гребёнка плотности
+        self._brush_done = QBrush(QColor(59, 155, 126, 140))
+        self._brush_future = QBrush(QColor(59, 49, 43, 170))
 
         self._pen_playhead = QPen(QColor("#10b981"), 2.2)
 
@@ -253,6 +255,12 @@ class MinimapWidget(QWidget):
         self._sync_editing = enabled
         self._loop_dragging_enabled = not enabled
         self._sync_overlay.setVisible(enabled)
+        # C3.2: адаптивная высота — 96 px только в режиме редактирования синхронизации
+        target_h = WIDGET_HEIGHT_SYNC if enabled else WIDGET_HEIGHT
+        if self.height() != target_h or self.minimumHeight() != target_h:
+            self.setFixedHeight(target_h)
+            self._rebuild_geometry()
+            self._sync_overlay.setGeometry(self.rect())
         if enabled:
             self._sync_overlay.raise_()
             self._drag_anchor = None
@@ -479,7 +487,7 @@ class MinimapWidget(QWidget):
                 bw = min(bw, self._inner_x + self._inner_w - bx)
                 if bw < 2.0:
                     continue
-                bh = min(body_h - 6.0, 5.0 + (notes_cnt / float(step)) * 4.5)
+                bh = min(body_h * 0.42, 3.5 + (notes_cnt / float(step)) * 3.0)
                 bh = max(2.0, bh)
                 by = self._body_top + (body_h - bh) * 0.5
                 bars.append((i, step, QRectF(bx, by, bw, bh)))

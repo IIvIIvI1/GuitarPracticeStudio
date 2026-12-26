@@ -64,19 +64,20 @@ class StringPaletteTests(ScrollTrackPolishBase):
             [QColor(c).name() for c in fretboard_widget.STRING_COLORS],
         )
 
-    def test_capsule_colors_from_string_palette(self):
+    def test_capsule_colors_calm_palette(self):
+        """C3.2: будущие ноты — спокойные монохромные капсулы, цвет струны — у активных/прошедших."""
         w = self.widget
-        self.assertEqual(w._cap_future_fill.color().name(), QColor("#151210").name())
+        self.assertEqual(w._cap_future_fill.color().name(), QColor("#1e1a17").name())
+        self.assertEqual(w._cap_future_pen.color().name(), QColor("#362f29").name())
+        self.assertAlmostEqual(w._cap_future_pen.widthF(), 1.0, places=3)
+        self.assertEqual(w._cap_future_text.name(), QColor("#d8d0c5").name())
+        self.assertFalse(hasattr(w, "_cap_played_pen"), "у прошедших капсул нет рамки")
+        self.assertFalse(hasattr(w, "_pen_act_halo"), "внешняя рамка-ореол удалена")
+
         for ci, hex_color in enumerate(fretboard_widget.STRING_COLORS):
             base = QColor(hex_color)
-            self.assertEqual(
-                w._cap_future_pen[ci].color().name(),
-                base.name(),
-                "будущая нота — контур цветом струны",
-            )
-            self.assertEqual(w._cap_future_text[ci].name(), base.name())
             played = w._cap_played_fill[ci]
-            self.assertEqual(played.alpha(), 65, "прошедшая нота — заливка alpha ~65")
+            self.assertEqual(played.alpha(), 40, "прошедшая нота — затухание alpha ~40")
             self.assertEqual(
                 (played.red(), played.green(), played.blue()),
                 (base.red(), base.green(), base.blue()),
@@ -91,6 +92,42 @@ class StringPaletteTests(ScrollTrackPolishBase):
             lum = 0.299 * base.red() + 0.587 * base.green() + 0.114 * base.blue()
             expected = QColor("#12100e").name() if lum >= 140.0 else QColor("#f5eee6").name()
             self.assertEqual(text, expected, "контрастный текст по яркости струны")
+
+    def test_future_capsule_is_monochrome(self):
+        """C3.2: будущие капсулы не зависят от струны — цвет струны не «шумит» заранее."""
+        w = self.widget
+        self.assertNotIsInstance(w._cap_future_pen, list, "одно перо на все струны")
+        self.assertNotIsInstance(w._cap_future_text, list, "один цвет текста на все струны")
+        for hex_color in fretboard_widget.STRING_COLORS:
+            base = QColor(hex_color)
+            self.assertNotEqual(w._cap_future_pen.color().name(), base.name())
+            self.assertNotEqual(w._cap_future_text.name(), base.name())
+
+    def test_active_string_highlight_is_delicate(self):
+        """C3.2: линия 1.5 px alpha 150 + локальный ореол 56×12 px (без «шпал» на всю ширину)."""
+        w = self.widget
+        self.assertAlmostEqual(w.STR_GLOW_HALF, 28.0, places=3)
+        for ci in range(len(fretboard_widget.STRING_COLORS)):
+            pen = w._str_hl_pen[ci]
+            self.assertAlmostEqual(pen.widthF(), 1.5, places=3)
+            self.assertLessEqual(pen.color().alpha(), 160)
+            grad = w._str_glow_brush[ci].gradient()
+            self.assertAlmostEqual(grad.finalStop().x(), w.STR_GLOW_HALF * 2.0, places=3)
+
+    def test_no_future_tail_and_no_outer_outline_in_paint_event(self):
+        with open(scroll_track_widget.__file__, encoding="utf-8") as fh:
+            src = fh.read()
+        tree = ast.parse(src)
+        cls = next(
+            n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "ScrollTrackWidget"
+        )
+        paint = next(
+            n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "paintEvent"
+        )
+        body = ast.get_source_segment(src, paint) or ""
+        self.assertNotIn("_tail_future", body, "у будущих нот нет хвоста-полосы")
+        self.assertNotIn("_pen_act_halo", body, "нет второй (внешней) рамки вокруг капсулы")
+        self.assertNotIn("glow_w", body, "нет широкой полосы-ореола на всю дорожку")
 
     def test_capsule_geometry_constants(self):
         w = self.widget

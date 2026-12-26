@@ -31,7 +31,7 @@ from ui.widgets.minimap_widget import MinimapWidget
 _app = QApplication.instance() or QApplication([])
 
 WIDTH = 400
-HEIGHT = 48
+HEIGHT = 58  # C3.2: обычный режим — 58 px (в sync-режиме карта раскрывается до 96 px)
 TAB_TOTAL = 48000
 MP3_TOTAL = 48000
 

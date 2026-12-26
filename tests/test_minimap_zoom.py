@@ -27,6 +27,7 @@ from ui.main_window import MainWindow
 from ui.widgets.minimap_widget import (
     STRIP_H_REF,
     WIDGET_HEIGHT,
+    WIDGET_HEIGHT_SYNC,
     MinimapWidget,
 )
 from ui.widgets.minimap_zoom_bar import MinimapZoomBar
@@ -77,11 +78,26 @@ class MinimapZoomBase(unittest.TestCase):
 
 
 class MinimapGeometryTests(MinimapZoomBase):
-    def test_widget_height_96(self):
-        self.assertEqual(WIDGET_HEIGHT, 96)
+    def test_widget_height_adaptive(self):
+        """C3.2: 58 px в обычном режиме, 96 px только в режиме синхронизации."""
+        self.assertEqual(WIDGET_HEIGHT, 58)
+        self.assertEqual(WIDGET_HEIGHT_SYNC, 96)
+        m = MinimapWidget()
+        self.assertEqual(m.height(), 58, "обычный режим — компактная высота")
+        self.assertEqual(m.minimumHeight(), 58)
+        self.assertEqual(m.maximumHeight(), 58)
+
+        m.set_sync_editing_enabled(True)
+        self.assertEqual(m.height(), 96, "режим синхронизации раскрывает карту")
+        self.assertEqual(m.maximumHeight(), 96)
+
+        m.set_sync_editing_enabled(False)
+        self.assertEqual(m.height(), 58, "после выхода из режима — снова 58 px")
+        self.assertEqual(m.maximumHeight(), 58)
+        m.deleteLater()
+
+        # База тестов работает в режиме синхронизации → 96 px
         self.assertEqual(self.minimap.height(), HEIGHT)
-        self.assertEqual(self.minimap.minimumHeight(), HEIGHT)
-        self.assertEqual(self.minimap.maximumHeight(), HEIGHT)
 
     def test_strip_and_body_scale_with_height(self):
         strip_h = max(12.0, STRIP_H_REF * (HEIGHT / 96.0))
@@ -93,6 +109,17 @@ class MinimapGeometryTests(MinimapZoomBase):
             self.minimap.in_section_strip(QPointF(200.0, 30.0)),
             "при 96 px тело карты начинается ниже полосы секций",
         )
+
+        # Обычный режим 58 px: полоса секций и тело масштабируются пропорционально
+        m = MinimapWidget()
+        self.assertEqual(m.height(), WIDGET_HEIGHT)
+        strip_h58 = max(12.0, STRIP_H_REF * (WIDGET_HEIGHT / 96.0))
+        self.assertAlmostEqual(m._strip_bottom, 3.0 + strip_h58, places=3)
+        self.assertAlmostEqual(m._body_top, 3.0 + strip_h58 + 2.0, places=3)
+        self.assertAlmostEqual(m._body_bottom, WIDGET_HEIGHT - 6.0, places=3)
+        self.assertTrue(m.in_section_strip(QPointF(200.0, 10.0)))
+        self.assertFalse(m.in_section_strip(QPointF(200.0, 30.0)))
+        m.deleteLater()
 
 
 class MinimapZoomLevelTests(MinimapZoomBase):

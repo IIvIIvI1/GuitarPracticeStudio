@@ -42,6 +42,8 @@ class ScrollTrackWidget(QWidget):
     CAPSULE_R = 6.0
     CAPSULE_W_WIDE = 34.0
     CAPSULE_W_NARROW = 26.0
+    # C3.2: локальный ореол активной ноты (полуширина в px, не на всю дорожку)
+    STR_GLOW_HALF = 28.0
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -81,9 +83,10 @@ class ScrollTrackWidget(QWidget):
         self._font_tech = QFont("Segoe UI", 8, QFont.Bold)
 
         self._qcolors = [QColor(c) for c in STRING_COLORS]
-        self._tail_future = [QColor(c.red(), c.green(), c.blue(), 65) for c in self._qcolors]
-        self._tail_active = [QColor(c.red(), c.green(), c.blue(), 190) for c in self._qcolors]
-        self._tail_played = QColor("#1c1815")
+        # C3.2: цвет струны у хвоста только у активных нот; прошедшие — нейтральные,
+        # у будущих нот хвоста нет вовсе (визуальная разгрузка).
+        self._tail_active = [QColor(c.red(), c.green(), c.blue(), 150) for c in self._qcolors]
+        self._tail_played = QColor("#241f1b")
         self._open_names = list(OPEN_NAMES)
         self._string_rows = 6
 
@@ -128,20 +131,19 @@ class ScrollTrackWidget(QWidget):
         self._pen_str_thin = QPen(QColor("#2f2722"), 1.2)
         self._pen_str_thick = QPen(QColor("#2f2722"), 2.0)
         self._pen_act_border = QPen(QColor("#f5eee6"), 2.0)
-        self._pen_act_halo = QPen(QColor(16, 185, 129, 90), 2.0)
         self._pen_hover_border = QPen(self._c_hover_border, 2.0)
         self._pen_sel_border = QPen(self._c_sel_border, 3.0)
 
-        # --- C3.1: кэш капсул нот и подсветки активной струны (только чтение в paintEvent) ---
+        # --- C3.1/C3.2: кэш капсул нот и подсветки активной струны (только чтение в paintEvent) ---
         self._pen_loop_edge = QPen(self._c_loop_edge, 1.5)
         self._brush_glow_act = QBrush(self._ph_grad_act)
         self._brush_glow_idle = QBrush(self._ph_grad_idle)
 
-        self._cap_future_fill = QBrush(QColor("#151210"))
-        self._cap_future_pen: list[QPen] = []
-        self._cap_future_text: list[QColor] = []
+        # C3.2: будущие ноты — спокойные монохромные капсулы (цвет струны только у активных)
+        self._cap_future_fill = QBrush(QColor("#1e1a17"))
+        self._cap_future_pen = QPen(QColor("#362f29"), 1.0)
+        self._cap_future_text = QColor("#d8d0c5")
         self._cap_played_fill: list[QColor] = []
-        self._cap_played_pen: list[QPen] = []
         self._cap_active_fill: list[QColor] = []
         self._cap_active_pen: list[QPen] = []
         self._cap_active_text: list[QColor] = []
@@ -149,19 +151,18 @@ class ScrollTrackWidget(QWidget):
         self._str_glow_brush: list[QBrush] = []
         for c in self._qcolors:
             r, g, b = c.red(), c.green(), c.blue()
-            self._cap_future_pen.append(QPen(c, 1.6))
-            self._cap_future_text.append(QColor(c))
-            self._cap_played_fill.append(QColor(r, g, b, 65))
-            self._cap_played_pen.append(QPen(QColor(r, g, b, 130), 1.2))
+            # C3.2: прошедшие ноты — мягкое затухание цветом струны (alpha 40, без рамки)
+            self._cap_played_fill.append(QColor(r, g, b, 40))
             self._cap_active_fill.append(QColor(r, g, b))
             self._cap_active_pen.append(QPen(c, 1.6))
             self._cap_active_text.append(_contrast_text(c))
-            grad = QLinearGradient(0.0, 0.0, 0.0, 12.0)
+            # Локальный горизонтальный ореол вокруг активной ноты (56×12 px, не во всю ширину)
+            grad = QLinearGradient(0.0, 0.0, self.STR_GLOW_HALF * 2.0, 0.0)
             grad.setColorAt(0.0, QColor(r, g, b, 0))
             grad.setColorAt(0.5, QColor(r, g, b, 55))
             grad.setColorAt(1.0, QColor(r, g, b, 0))
             self._str_glow_brush.append(QBrush(grad))
-            self._str_hl_pen.append(QPen(QColor(r, g, b, 235), 1.8))
+            self._str_hl_pen.append(QPen(QColor(r, g, b, 150), 1.5))
 
         # Активные струны под курсором (обновляются в set_position/set_window)
         self._active_strings: tuple = ()
@@ -510,18 +511,13 @@ class ScrollTrackWidget(QWidget):
             p.setPen(self._qcolors[i % len(self._qcolors)])
             p.drawText(QRectF(8.0, y - 12.0, 42.0, 24.0), Qt.AlignVCenter | Qt.AlignLeft, self._open_names[i])
 
-        # --- C3.1: подсветка активных струн (полоса 1.8 px + мягкий ореол из кэша) ---
+        # --- C3.1/C3.2: деликатная подсветка активной струны (линия 1.5 px, без «шпал») ---
         if self._active_strings:
-            glow_w = max(0.0, w - 56.0)
             for r in self._active_strings:
                 if not (0 <= r < self._string_rows):
                     continue
                 y = string_ys[r]
                 ci = r % len(self._qcolors)
-                p.save()
-                p.translate(54.0, y - 6.0)
-                p.fillRect(QRectF(0.0, 0.0, glow_w, 12.0), self._str_glow_brush[ci])
-                p.restore()
                 p.setPen(self._str_hl_pen[ci])
                 p.drawLine(QPointF(54.0, y), QPointF(w - 2.0, y))
 
@@ -536,18 +532,19 @@ class ScrollTrackWidget(QWidget):
             active = offset <= elapsed < (offset + dur)
             played = x < ph_x - 12.0
 
-            if tail_end > max(54.0, x + 8.0) and x <= w + 28.0:
+            # C3.2: хвост рисуется только у активных (цвет струны) и прошедших (нейтральный);
+            # у будущих нот хвоста нет — только спокойная капсула.
+            if (active or played) and tail_end > max(54.0, x + 8.0) and x <= w + 28.0:
                 x0t = max(54.0, x)
                 x1t = min(w - 2.0, tail_end)
                 if x1t > x0t:
                     for st, _fr in pos:
                         if 1 <= st <= self._string_rows:
                             y = string_ys[st - 1]
-                            ci = (st - 1) % len(self._qcolors)
                             t_col = (
-                                self._tail_active[ci]
+                                self._tail_active[(st - 1) % len(self._qcolors)]
                                 if active
-                                else (self._tail_played if played else self._tail_future[ci])
+                                else self._tail_played
                             )
                             p.fillRect(QRectF(x0t, y - 4.0, x1t - x0t, 8.0), t_col)
 
@@ -561,23 +558,26 @@ class ScrollTrackWidget(QWidget):
                 ci = (st - 1) % len(self._qcolors)
                 rect = self._capsule_rect(x, y, int(fr))
                 if active:
-                    p.setBrush(Qt.NoBrush)
-                    p.setPen(self._pen_act_halo)
-                    p.drawRoundedRect(rect.adjusted(-3.0, -3.0, 3.0, 3.0), self.CAPSULE_R, self.CAPSULE_R)
+                    # C3.2: мягкий локальный ореол из кэша (56×12 px) вместо внешней рамки
+                    p.save()
+                    p.translate(x - self.STR_GLOW_HALF, y - 6.0)
+                    p.fillRect(QRectF(0.0, 0.0, self.STR_GLOW_HALF * 2.0, 12.0), self._str_glow_brush[ci])
+                    p.restore()
                     p.setBrush(self._cap_active_fill[ci])
                     p.setPen(self._cap_active_pen[ci])
                     p.drawRoundedRect(rect, self.CAPSULE_R, self.CAPSULE_R)
                     p.setPen(self._cap_active_text[ci])
                 elif played:
                     p.setBrush(self._cap_played_fill[ci])
-                    p.setPen(self._cap_played_pen[ci])
+                    p.setPen(Qt.NoPen)
                     p.drawRoundedRect(rect, self.CAPSULE_R, self.CAPSULE_R)
                     p.setPen(self._c_played_text)
                 else:
+                    # C3.2: спокойная монохромная капсула (цвет струны — только у активных/прошедших)
                     p.setBrush(self._cap_future_fill)
-                    p.setPen(self._cap_future_pen[ci])
+                    p.setPen(self._cap_future_pen)
                     p.drawRoundedRect(rect, self.CAPSULE_R, self.CAPSULE_R)
-                    p.setPen(self._cap_future_text[ci])
+                    p.setPen(self._cap_future_text)
                 if 27 <= fr <= 87:
                     p.drawText(rect, Qt.AlignCenter, "×" if fr >= 42 else "●")
                 else:

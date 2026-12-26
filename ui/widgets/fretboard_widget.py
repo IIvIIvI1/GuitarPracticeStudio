@@ -6,6 +6,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
+from ui.i18n import tr
+
 STRING_COLORS = [
     "#38bdf8",  # 1-я (E) — небесно-голубой
     "#34d399",  # 2-я (B) — мягкий изумруд
@@ -43,6 +45,9 @@ class FretboardWidget(QWidget):
         self.STRINGS = 6
         self._open_midi = [STD_OPEN_MIDI[i] for i in range(1, 7)]
         self._open_labels = list(OPEN_LABELS)
+        # C3.2: каподастр (лад, на котором стоит каподастр; 0 = без каподастра)
+        self._capo = 0
+        self._lang = "ru"
 
         self.top_pad = 26.0
         self.bot_pad = 16.0
@@ -113,6 +118,34 @@ class FretboardWidget(QWidget):
         self.STRINGS = len(vals)
         self.reset_view()
 
+    def set_capo(self, capo) -> None:
+        """C3.2: лад каподастра (0..24, 0 = без каподастра)."""
+        try:
+            val = int(capo or 0)
+        except (TypeError, ValueError):
+            val = 0
+        val = max(0, min(24, val))
+        if val == self._capo:
+            return
+        self._capo = val
+        self.update()
+
+    def set_language(self, lang) -> None:
+        """C3.2: язык подписи каподастра («Капо N» / «Capo N»)."""
+        self._lang = "en" if str(lang or "").strip().lower().startswith("en") else "ru"
+        self.update()
+
+    def _capo_label(self) -> str:
+        if self._capo <= 0:
+            return ""
+        tpl = tr(self._lang, "capo_badge")
+        if not tpl or tpl == "capo_badge" or "capo_badge" in tpl:
+            tpl = "Capo {0}" if self._lang == "en" else "Капо {0}"
+        try:
+            return tpl.format(self._capo)
+        except Exception:
+            return str(self._capo)
+
     def reset_view(self):
         self._cur_pts = []
         self._prev_pts = []
@@ -145,6 +178,12 @@ class FretboardWidget(QWidget):
         self._c_fret_txt = QColor("#94a3b8")
         self._c_steel = QColor("#c8a96e")
         self._c_nickel = QColor("#e2e8f0")
+        # C3.2: в покое струны — спокойный графитовый цвет (цвет STRING_COLORS — только при звучании)
+        self._c_string_idle = QColor(58, 51, 44, 110)
+        self._pen_capo = QPen(QColor("#10b981"), 1.4)
+        self._c_capo_fill = QColor(16, 185, 129, 70)
+        self._c_capo_text = QColor("#10b981")
+        self._font_capo = QFont("Segoe UI", 8, QFont.Bold)
         self._c_card_fill = QColor("#111827")
         self._c_light = QColor("#cbd5e1")
         self._c_muted = QColor("#64748b")
@@ -169,7 +208,8 @@ class FretboardWidget(QWidget):
         self._scale_fills = []
         for c in self._qcols:
             self._scale_pens.append(QPen(QColor(c.red(), c.green(), c.blue(), 135), 1.1))
-            self._preview_pens.append(QPen(c, 1.2))
+            # C3.2: будущие позиции — нейтральная графитовая рамка (без цвета струны)
+            self._preview_pens.append(QPen(self._c_string_idle, 1.2))
             self._scale_fills.append(QColor(c.red(), c.green(), c.blue(), 42))
 
         # LUT затухания: 12 ступеней альфы на каждую струну (ноль аллокаций в кадре)
@@ -256,7 +296,8 @@ class FretboardWidget(QWidget):
     def _note_label(self, st, fr):
         idx = int(st) - 1
         base = self._open_midi[idx] if 0 <= idx < len(self._open_midi) else 64
-        return NOTE_NAMES[(base + int(fr)) % 12]
+        # C3.2: с каподастром нота звучит выше на capo полутонов
+        return NOTE_NAMES[(base + self._capo + int(fr)) % 12]
 
     def _suggest_finger(self, fr, min_active_fret):
         if fr <= 0:
@@ -533,7 +574,8 @@ class FretboardWidget(QWidget):
             y0_s = self._string_y(s, x0)
             y1_s = self._string_y(s, x1)
             lw = 1.1 + (s - 1) * 0.35
-            scol = self._c_steel if s >= 4 else self._c_nickel
+            # C3.2: спокойные графитовые струны; цвет STRING_COLORS загорается при звучании
+            scol = self._c_string_idle
 
             # Подсветка активной струны (B5.2): мягкое свечение под нитью, без градиентов
             step = glow_steps[s - 1]
@@ -555,6 +597,21 @@ class FretboardWidget(QWidget):
 
             p.setPen(self._qcols[(s - 1) % len(self._qcols)])
             p.drawText(QRectF(6, y0_s - 9, 36, 18), Qt.AlignVCenter | Qt.AlignLeft, self._open_labels[s - 1])
+
+        # C3.2: аккуратная отметка порожка каподастра на соответствующем ладу
+        if self._capo > 0:
+            fx_c = self._fret_x(self._capo - 0.5)
+            if x0 <= fx_c <= x1:
+                yt_c, yb_c = self._neck_bounds(fx_c)
+                p.setPen(self._pen_capo)
+                p.setBrush(self._c_capo_fill)
+                p.drawRoundedRect(QRectF(fx_c - 3.0, yt_c - 3.0, 6.0, yb_c - yt_c + 6.0), 3, 3)
+                capo_txt = self._capo_label()
+                if capo_txt:
+                    p.setFont(self._font_capo)
+                    p.setPen(self._c_capo_text)
+                    p.drawText(QRectF(fx_c - 40.0, yb_c + 2.0, 80.0, 16.0), Qt.AlignCenter, capo_txt)
+                    p.setFont(self._font_open)
 
         # Верхняя информационная строка: Аккорд + Ноты
         cur_txt = self._chord_name if self._chord_name else "—"
@@ -630,7 +687,7 @@ class FretboardWidget(QWidget):
             p.setBrush(self._c_preview_fill)
             p.drawEllipse(QPointF(mx, my), r, r)
             p.setFont(self._font_small)
-            p.setPen(self._c_fret_txt)
+            p.setPen(self._c_muted)
             p.drawText(QRectF(mx - r, my - r, r * 2, r * 2), Qt.AlignCenter, str(fr))
 
         # Активные ноты с радиальным свечением и подсказкой пальца

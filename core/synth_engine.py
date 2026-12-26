@@ -24,7 +24,9 @@ def note_to_midi(track: Track, note: Note) -> int:
         base = BASS_OPEN_MIDI[min(s_idx, len(BASS_OPEN_MIDI) - 1)]
     else:
         base = GUITAR_OPEN_MIDI[min(s_idx, len(GUITAR_OPEN_MIDI) - 1)]
-    return max(24, min(108, base + int(note.fret)))
+    # C3.2: каподастр поднимает строй на capo полутонов (лады считаются от каподастра)
+    capo = int(getattr(track, "capo", 0) or 0)
+    return max(24, min(108, base + capo + int(note.fret)))
 
 def apply_loop_crossfade(stereo_buf: np.ndarray, sample_rate: int) -> np.ndarray:
     """Equal-power кроссфейд (10 мс) без провала громкости на стыке петли."""
