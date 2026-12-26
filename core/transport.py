@@ -5,6 +5,17 @@ from datetime import datetime, timezone
 import numpy as np
 
 from core.audio_out import AudioOut
+from core.count_in import (
+    DEFAULT_COUNT_IN_BARS,
+    EMPTY_PLAN,
+    LOOP_FIRST,
+    MODE_CLICKS,
+    MODE_NONE,
+    clamp_count_in_bars,
+    normalize_loop_mode,
+    normalize_mode,
+    plan_count_in,
+)
 from core.gp_importer import LazySongHandle
 from core.models import LoopRegion, PracticeSession, Song
 from core.synth_engine import SynthEngine, render_metronome_click, render_stick_click
@@ -41,6 +52,11 @@ class Transport:
         self.metro_mode: str = "all"
         self.metro_volume: float = 0.70
 
+        # B5.4: отсчёт (Count-in) и умный разгон петли
+        self.count_in_bars: int = DEFAULT_COUNT_IN_BARS
+        self.count_in_mode: str = MODE_CLICKS
+        self.count_in_loop_mode: str = LOOP_FIRST
+
         self._track_buffers_1x: list[np.ndarray] = []
         self._track_volumes: list[float] = []
         self._track_muted: list[bool] = []
@@ -52,6 +68,10 @@ class Transport:
         self._play_start_sample: int = 0
         self._preroll_total_samples: int = 0
         self._preroll_clicks: int = 0
+        self._preroll_beats: float = 0.0
+        self._preroll_pulse_beats: float = 1.0
+        self._count_in_visual_only: bool = False
+        self._preroll_each_loop: bool = False
         self.current_speed_factor: float = 1.0
         self.clean_passes_streak: int = 0
         self.restarts_count: int = 0
@@ -123,6 +143,16 @@ class Transport:
         self.audio.metro_gain = 0.0 if new_mode == "off" else new_vol
         if mode_changed:
             self._rebuild_playback_buffer_async(keep_pos=True, with_preroll=False)
+
+    def set_count_in_settings(self, bars: int, mode: str, loop_mode: str) -> None:
+        """B5.4: длина отсчёта (0/1/2/4 такта), режим (клики / музыкальный разгон) и повтор петли.
+
+        Значения применяются на следующем старте (play) или фоновой пересборке буфера —
+        во время звучания отсчёт не меняется, чтобы не было рывков.
+        """
+        self.count_in_bars = clamp_count_in_bars(bars)
+        self.count_in_mode = normalize_mode(mode)
+        self.count_in_loop_mode = normalize_loop_mode(loop_mode)
 
     def set_target_gain(self, gain: float) -> None:
         new_g = max(0.0, min(1.5, float(gain)))
@@ -199,7 +229,21 @@ class Transport:
         if not in_pre:
             return 0.0
         frac = pos / float(self._preroll_total_samples)
-        return -float(self._preroll_clicks) * (1.0 - frac)
+        return -float(self._preroll_beats) * (1.0 - frac)
+
+    @property
+    def count_in_visual_pulse(self) -> bool:
+        """B5.4: True при рабочем темпе > 180 BPM — UI показывает мягкий пульс без цифр."""
+        return bool(self._count_in_visual_only)
+
+    @property
+    def count_in_pulse_beats(self) -> float:
+        """B5.4: ширина одной «крупной доли» пульса (2.0 при темпе > 180 BPM)."""
+        return float(self._preroll_pulse_beats)
+
+    @property
+    def preroll_total_samples(self) -> int:
+        return int(self._preroll_total_samples)
 
     @property
     def audible_sample_pos(self) -> int:
@@ -272,34 +316,94 @@ class Transport:
                     overlay[rel_pos : rel_pos + take] += clk[:take]
         return overlay
 
-    def _build_preroll_buffer(self, song: Song, start_s: int, use_preroll: bool, speed: float) -> tuple[np.ndarray, int]:
-        if not use_preroll or not song.tracks:
-            return np.zeros((0, 2), dtype=np.float32), 0
+    # --- Отсчёт / разгон петли (B5.4) ---
+
+    def _count_in_plan(self, song: Song, start_s: int, speed: float):
+        """План отсчёта перед точкой старта / точкой A (чистая логика core/count_in.py)."""
+        return plan_count_in(
+            song,
+            start_s,
+            bars=self.count_in_bars,
+            mode=self.count_in_mode,
+            loop_mode=self.count_in_loop_mode,
+            speed=speed,
+        )
+
+    def _publish_preroll_state(self, plan) -> None:
+        """Публикует метаданные отсчёта для UI (только из GUI-потока или после проверки _build_gen)."""
+        self._preroll_beats = float(plan.beats)
+        self._preroll_pulse_beats = float(plan.pulse_beats)
+        self._count_in_visual_only = bool(plan.visual_pulse_only)
+        self._preroll_each_loop = bool(plan.repeat_each_loop)
+        self._preroll_clicks = int(plan.clicks)
+
+    def _mix_preroll_tracks(self, track_bufs: list[np.ndarray], target_len: int) -> np.ndarray:
+        """Сводит дорожки такта A − 1 в один буфер той же длины, что и preroll."""
+        mix = np.zeros((max(0, int(target_len)), 2), dtype=np.float32)
+        if not track_bufs or target_len <= 0:
+            return mix
+        gains = self._compute_effective_gains()
+        active = 0
+        for i, buf in enumerate(track_bufs):
+            g = gains[i] if i < len(gains) else 0.0
+            if g <= 1e-4:
+                continue
+            take = min(int(target_len), buf.shape[0])
+            if take > 0:
+                mix[:take] += buf[:take] * g
+                active += 1
+        if active > 1:
+            mix *= 1.0 / float(np.sqrt(active))
+        np.clip(mix, -1.0, 1.0, out=mix)
+        return mix
+
+    def _build_count_in_buffer(
+        self,
+        song: Song,
+        plan,
+        speed: float,
+        allow_wsola_compute: bool = True,
+    ) -> np.ndarray:
+        """B5.4: preroll-буфер по готовому плану — клики метронома или такт A − 1.
+
+        Буфер играет ПЕРЕД телом петли, поэтому audible_sample_pos песни не сдвигается.
+        """
+        total = int(plan.total_samples)
+        if plan.mode == MODE_NONE or total <= 0:
+            return np.zeros((0, 2), dtype=np.float32)
+
         sr = song.sample_rate
-        m_idx = self._find_measure_index(song, start_s)
-        measure = song.tracks[0].measures[m_idx]
-        num, den = measure.time_sig
-        pulses = self._get_bar_pulse_count(num, den)
+        if plan.mode == MODE_CLICKS:
+            buf = np.zeros((total, 2), dtype=np.float32)
+            if plan.pulse_samples <= 0 or plan.clicks <= 0:
+                return buf
+            vol = max(0.35, self.metro_volume)
+            ppb = max(1, int(plan.clicks // max(1, plan.bars))) if plan.bars > 0 else int(plan.clicks)
+            stick_first = render_stick_click(sr, is_first=True) * vol
+            stick_reg = render_stick_click(sr, is_first=False) * vol
+            for c in range(int(plan.clicks)):
+                pos = c * int(plan.pulse_samples)
+                if pos >= total:
+                    break
+                clk = stick_first if (c % ppb == 0) else stick_reg
+                take = min(clk.shape[0], total - pos)
+                buf[pos : pos + take] += clk[:take]
+            return buf
 
-        orig_pulse_samples = measure.duration_sample / float(pulses)
-        scaled_step = max(1, int(round(orig_pulse_samples / max(0.10, speed))))
-
-        offset_in_bar = max(0, start_s - measure.start_sample)
-        pulses_passed = int(round(offset_in_bar / max(1.0, orig_pulse_samples)))
-        clicks = pulses if pulses_passed == 0 else max(1, pulses - pulses_passed)
-
-        total_scaled = scaled_step * clicks
-        buf = np.zeros((total_scaled, 2), dtype=np.float32)
-        vol = max(0.35, self.metro_volume)
-        stick_first = render_stick_click(sr, is_first=True) * vol
-        stick_reg = render_stick_click(sr, is_first=False) * vol
-
-        for c in range(clicks):
-            pos = c * scaled_step
-            clk = stick_first if c == 0 else stick_reg
-            take = min(clk.shape[0], total_scaled - pos)
-            buf[pos : pos + take] += clk[:take]
-        return buf, clicks
+        # Музыкальный разгон: такт A − 1 вплоть до точки старта
+        track_bufs, metro_buf = self._slice_tracks_and_metro(
+            song,
+            int(plan.preroll_start_sample),
+            int(plan.preroll_end_sample),
+            speed,
+            allow_wsola_compute=allow_wsola_compute,
+        )
+        mix = self._mix_preroll_tracks(track_bufs, total)
+        if self.metro_mode != "off" and metro_buf is not None and metro_buf.shape[0] > 0:
+            take = min(total, metro_buf.shape[0])
+            if take > 0:
+                mix[:take] += metro_buf[:take] * self.metro_volume
+        return mix
 
     # --- Слайсинг с WSOLA ---
 
@@ -400,8 +504,9 @@ class Transport:
                 is_loop = (end_s - start_s) < total
                 spd = self.current_speed_factor
 
-                preroll_buf, clicks = self._build_preroll_buffer(
-                    song, start_s, with_preroll and (self.loop.pre_roll_clicks > 0), spd
+                plan = self._count_in_plan(song, start_s, spd) if with_preroll else EMPTY_PLAN
+                preroll_buf = self._build_count_in_buffer(
+                    song, plan, spd, allow_wsola_compute=True
                 )
                 track_bufs, metro_buf = self._slice_tracks_and_metro(
                     song, start_s, end_s, spd, allow_wsola_compute=True
@@ -410,7 +515,7 @@ class Transport:
                     return
 
                 self._preroll_total_samples = int(preroll_buf.shape[0])
-                self._preroll_clicks = clicks
+                self._publish_preroll_state(plan)
                 self._play_start_sample = start_s
                 self.audio.metro_gain = 0.0 if self.metro_mode == "off" else self.metro_volume
                 self.audio.set_prepared_audio(
@@ -423,6 +528,7 @@ class Transport:
                     speed_factor=spd,
                     target_orig_sample=saved_sample,
                     metro_buf=metro_buf,
+                    preroll_each_loop=self._preroll_each_loop,
                 )
                 if callable(on_done):
                     on_done()
@@ -509,15 +615,14 @@ class Transport:
 
         actual_start = self._play_start_sample if (not is_loop and start_s <= self._play_start_sample < end_s) else start_s
 
-        preroll_buf, clicks = self._build_preroll_buffer(
-            song, actual_start, self.loop.pre_roll_clicks > 0, spd
-        )
+        plan = self._count_in_plan(song, actual_start, spd)
+        preroll_buf = self._build_count_in_buffer(song, plan, spd, allow_wsola_compute=False)
         track_bufs, metro_buf = self._slice_tracks_and_metro(
             song, actual_start, end_s, spd, allow_wsola_compute=False
         )
 
         self._preroll_total_samples = int(preroll_buf.shape[0])
-        self._preroll_clicks = clicks
+        self._publish_preroll_state(plan)
         self._play_start_sample = actual_start
         self.audio.metro_gain = 0.0 if self.metro_mode == "off" else self.metro_volume
         self.audio.set_prepared_audio(
@@ -530,6 +635,7 @@ class Transport:
             speed_factor=spd,
             target_orig_sample=None,
             metro_buf=metro_buf,
+            preroll_each_loop=self._preroll_each_loop,
         )
         self.audio.start()
         self._is_playing = True

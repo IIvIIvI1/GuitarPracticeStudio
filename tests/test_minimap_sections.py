@@ -244,6 +244,32 @@ class MinimapHitTestTests(unittest.TestCase):
         w.mouseMoveEvent(_StubMouseEvent(QPointF(250.0, 30.0), Qt.NoButton, Qt.NoButton))
         self.assertEqual(w.toolTip(), "", "в теле карты тултип секции убирается")
 
+    def test_tooltip_includes_measure_range(self):
+        """B5.4: tooltip плашки секции показывает диапазон тактов (1-based, ru/en)."""
+        w = MinimapWidget()
+        w.resize(400, 48)
+        sections = [
+            {"title": "Intro", "start_ratio": 0.0, "end_ratio": 0.4, "seg_index": 0,
+             "start_measure": 0, "end_measure": 3},
+            {"title": "Chorus", "start_ratio": 0.4, "end_ratio": 1.0, "seg_index": 4,
+             "start_measure": 16, "end_measure": 23},
+        ]
+        w.set_song_data(_demo_segments(), sections, lang="ru")
+        w.mouseMoveEvent(_StubMouseEvent(QPointF(250.0, 10.0), Qt.NoButton, Qt.NoButton))
+        self.assertEqual(w.toolTip(), "Chorus (такты 17–24)")
+
+        w.mouseMoveEvent(_StubMouseEvent(QPointF(50.0, 10.0), Qt.NoButton, Qt.NoButton))
+        self.assertEqual(w.toolTip(), "Intro (такты 1–4)")
+
+        # Переключение языка меняет подпись диапазона без перезагрузки песни
+        w.set_language("en")
+        w.mouseMoveEvent(_StubMouseEvent(QPointF(250.0, 10.0), Qt.NoButton, Qt.NoButton))
+        self.assertEqual(w.toolTip(), "Chorus (bars 17–24)")
+
+        w.set_language("ru")
+        w.mouseMoveEvent(_StubMouseEvent(QPointF(250.0, 10.0), Qt.NoButton, Qt.NoButton))
+        self.assertEqual(w.toolTip(), "Chorus (такты 17–24)")
+
     def test_drag_in_body_emits_loop_range(self):
         w = self._widget()
         seen = {"section": [], "segment": [], "loop": []}

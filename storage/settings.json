@@ -11,5 +11,8 @@
     "blocksize": 256
   },
   "sync_offset_ms": 0,
+  "count_in_bars": 1,
+  "count_in_mode": "clicks",
+  "count_in_loop_mode": "first",
   "schema_version": 1
 }

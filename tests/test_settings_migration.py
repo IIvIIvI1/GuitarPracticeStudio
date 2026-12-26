@@ -73,6 +73,39 @@ class SettingsMigrationTests(unittest.TestCase):
         self.assertEqual(data["schema_version"], 99)
         self.assertEqual(data["sync_offset_ms"], 999)
 
+    def test_count_in_defaults_when_keys_missing(self):
+        """B5.4: старый settings.json без ключей отсчёта → дефолты 1 такт / клики / 1-й круг."""
+        with open(self.settings_path, "w", encoding="utf-8") as f:
+            json.dump({"schema_version": 1, "sync_offset_ms": 12}, f)
+
+        cfg = self.storage.load_count_in_settings()
+
+        self.assertEqual(
+            cfg,
+            {"count_in_bars": 1, "count_in_mode": "clicks", "count_in_loop_mode": "first"},
+        )
+
+    def test_count_in_save_roundtrip_keeps_other_keys(self):
+        """B5.4: сохранение отсчёта не затирает sync_offset_ms/schema_version и нормализует мусор."""
+        with open(self.settings_path, "w", encoding="utf-8") as f:
+            json.dump({"schema_version": 1, "sync_offset_ms": 33, "tabs_dir": ""}, f)
+
+        self.storage.save_count_in_settings(4, "preroll", "every")
+        self.assertEqual(
+            self.storage.load_count_in_settings(),
+            {"count_in_bars": 4, "count_in_mode": "preroll", "count_in_loop_mode": "every"},
+        )
+        with open(self.settings_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        self.assertEqual(data["sync_offset_ms"], 33)
+        self.assertEqual(data["schema_version"], 1)
+
+        self.storage.save_count_in_settings(3, "xxx", "yyy")
+        cfg = self.storage.load_count_in_settings()
+        self.assertEqual(cfg["count_in_bars"], 2)
+        self.assertEqual(cfg["count_in_mode"], "clicks")
+        self.assertEqual(cfg["count_in_loop_mode"], "first")
+
 
 if __name__ == "__main__":
     unittest.main()

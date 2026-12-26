@@ -83,6 +83,7 @@ AI_Roadmap.md
 # Personal IDE & AI workflow docs
 .clinerules/
 .clinrulse/
+.clineignore
 .vscode/
 AI_Roadmap.md
 ARCHITECTURE.md

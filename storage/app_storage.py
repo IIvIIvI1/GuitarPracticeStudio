@@ -157,6 +157,58 @@ class AppStorage:
         with open(self.settings_path, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
 
+    def load_count_in_settings(self) -> dict:
+        """B5.4: настройки отсчёта (Count-in). Отсутствующие ключи → дефолты (1 такт, клики, 1-й круг)."""
+        cfg = {
+            "count_in_bars": 1,
+            "count_in_mode": "clicks",
+            "count_in_loop_mode": "first",
+        }
+        if not os.path.isfile(self.settings_path):
+            return cfg
+        try:
+            with open(self.settings_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            return cfg
+
+        bars = data.get("count_in_bars", cfg["count_in_bars"])
+        if bars not in (0, 1, 2, 4):
+            try:
+                bars = min((0, 1, 2, 4), key=lambda c: abs(c - int(bars)))
+            except (TypeError, ValueError):
+                bars = cfg["count_in_bars"]
+        mode = str(data.get("count_in_mode", cfg["count_in_mode"]) or "").strip().lower()
+        loop_mode = str(
+            data.get("count_in_loop_mode", cfg["count_in_loop_mode"]) or ""
+        ).strip().lower()
+        return {
+            "count_in_bars": int(bars),
+            "count_in_mode": mode if mode in ("clicks", "preroll") else "clicks",
+            "count_in_loop_mode": loop_mode if loop_mode in ("first", "every", "off") else "first",
+        }
+
+    def save_count_in_settings(self, bars: int, mode: str, loop_mode: str) -> None:
+        """B5.4: сохраняет только ключи отсчёта, не затирая остальные настройки и schema_version."""
+        data = {}
+        if os.path.isfile(self.settings_path):
+            try:
+                with open(self.settings_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+        try:
+            bars_v = int(bars)
+        except (TypeError, ValueError):
+            bars_v = 1
+        data["count_in_bars"] = min((0, 1, 2, 4), key=lambda c: abs(c - bars_v))
+        data["count_in_mode"] = "preroll" if str(mode) == "preroll" else "clicks"
+        data["count_in_loop_mode"] = (
+            loop_mode if loop_mode in ("first", "every", "off") else "first"
+        )
+        with open(self.settings_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+
     def get_active_user_bank(self) -> str | None:
         if _is_valid_sf2(self.user_bank_path):
             return self.user_bank_path

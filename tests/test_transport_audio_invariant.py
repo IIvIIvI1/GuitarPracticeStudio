@@ -242,7 +242,10 @@ class TransportInvariantTests(_AudioInvariantBase):
         tr.play()
         stream = _FakeStream.instances[0]
         total = tr.song_handle.get_song().total_samples()
-        for _ in range(total // BLOCK + 2):
+        # B5.4: перед телом песни по умолчанию звучит 1 такт отсчёта (preroll),
+        # поэтому доигрываем preroll + трек.
+        preroll = tr.preroll_total_samples
+        for _ in range((preroll + total) // BLOCK + 3):
             _tick(tr.audio, stream)
         self.assertFalse(tr.is_playing, "после конца трека транспорт сам уходит в паузу")
 

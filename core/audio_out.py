@@ -63,6 +63,7 @@ class AudioOut:
         self.metro_gain: float = 0.70
 
         self._is_loop: bool = False
+        self._preroll_each_loop: bool = False
         self._speed_factor: float = 1.0
         self._orig_start_sample: int = 0
         self._orig_span_samples: int = 1
@@ -110,6 +111,7 @@ class AudioOut:
         speed_factor: float,
         target_orig_sample: int | None = None,
         metro_buf: np.ndarray | None = None,
+        preroll_each_loop: bool = False,
     ) -> None:
         with self._lock:
             self._preroll_buf = preroll_buf
@@ -119,6 +121,7 @@ class AudioOut:
             self._metro_buf = metro_buf if (metro_buf is not None and metro_buf.shape[0] == buf_len) else np.zeros((0, 2), dtype=np.float32)
 
             self._is_loop = bool(is_loop)
+            self._preroll_each_loop = bool(preroll_each_loop)
             self._orig_start_sample = int(orig_start_sample)
             self._orig_span_samples = max(1, int(orig_span_samples))
             self._speed_factor = float(speed_factor)
@@ -188,25 +191,35 @@ class AudioOut:
         try:
             filled = 0
             pre = self._preroll_buf
-            if self.preroll_cursor < pre.shape[0]:
-                take = min(frames, pre.shape[0] - self.preroll_cursor)
-                outdata[:take] = pre[self.preroll_cursor : self.preroll_cursor + take]
-                self.preroll_cursor += take
-                filled += take
-                self._anchor_in_preroll = True
-                self._anchor_cursor = self.preroll_cursor
-                self._anchor_perf = time.perf_counter()
-
+            pre_len = pre.shape[0]
             buf_len = self._track_bufs[0].shape[0] if self._track_bufs else 0
             while filled < frames:
+                # B5.4: preroll играет перед стартом, а при preroll_each_loop —
+                # ещё и перед каждым новым кругом петли (без выделения памяти).
+                if self.preroll_cursor < pre_len:
+                    take = min(frames - filled, pre_len - self.preroll_cursor)
+                    outdata[filled : filled + take] = pre[
+                        self.preroll_cursor : self.preroll_cursor + take
+                    ]
+                    self.preroll_cursor += take
+                    filled += take
+                    self._anchor_in_preroll = True
+                    self._anchor_cursor = self.preroll_cursor
+                    self._anchor_perf = time.perf_counter()
+                    continue
+
                 if buf_len <= 0:
                     outdata[filled:].fill(0.0)
                     break
+
                 rem = buf_len - self.play_cursor
                 if rem <= 0:
                     if self._is_loop:
                         self.play_cursor = 0
                         self.loops_completed += 1
+                        if self._preroll_each_loop and pre_len > 0:
+                            self.preroll_cursor = 0
+                            continue
                         rem = buf_len
                     else:
                         outdata[filled:].fill(0.0)
@@ -223,6 +236,8 @@ class AudioOut:
                 if self.play_cursor >= buf_len and self._is_loop:
                     self.play_cursor = 0
                     self.loops_completed += 1
+                    if self._preroll_each_loop and pre_len > 0:
+                        self.preroll_cursor = 0
 
                 self._anchor_in_preroll = False
                 self._anchor_cursor = self.play_cursor

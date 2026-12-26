@@ -72,6 +72,7 @@ class MinimapWidget(QWidget):
 
         self._sections = []
         self._hover_section = None
+        self._lang = "ru"
 
         self._drag_anchor = None
         self._drag_current = None
@@ -129,7 +130,7 @@ class MinimapWidget(QWidget):
 
     # --- Публичное API ---
 
-    def set_song_data(self, segments, sections=None):
+    def set_song_data(self, segments, sections=None, lang=None):
         self._segments = list(segments or [])
         self._current_idx = 0
         self._loop_start = 0
@@ -138,10 +139,17 @@ class MinimapWidget(QWidget):
         self._drag_anchor = None
         self._drag_current = None
         self._dragging = False
-        self.set_sections(sections or [])
+        self.set_sections(sections or [], lang=lang)
 
-    def set_sections(self, sections):
+    def set_language(self, lang) -> None:
+        """B5.4: язык подсказки секции («такты 17–24» / «bars 17–24»)."""
+        self._lang = "en" if str(lang or "").strip().lower().startswith("en") else "ru"
+        self.setToolTip(self._section_tooltip(self._hover_section))
+
+    def set_sections(self, sections, lang=None):
         """B5.3: секции в нормализованных долях [0..1] (см. ui/song_adapter.sections_to_minimap)."""
+        if lang is not None:
+            self._lang = "en" if str(lang).strip().lower().startswith("en") else "ru"
         cleaned = []
         for sec in sections or []:
             if not isinstance(sec, dict):
@@ -159,12 +167,22 @@ class MinimapWidget(QWidget):
             r1 = max(0.0, min(1.0, r1))
             if r1 <= r0:
                 continue
+            try:
+                sm = sec.get("start_measure")
+                em = sec.get("end_measure")
+                start_measure = int(sm) if sm is not None else None
+                end_measure = int(em) if em is not None else None
+            except (TypeError, ValueError):
+                start_measure = None
+                end_measure = None
             cleaned.append(
                 {
                     "title": title,
                     "start_ratio": r0,
                     "end_ratio": r1,
                     "seg_index": seg_index,
+                    "start_measure": start_measure,
+                    "end_measure": end_measure,
                     "palette": section_palette_id(title),
                 }
             )
@@ -315,7 +333,16 @@ class MinimapWidget(QWidget):
     def _section_tooltip(self, idx) -> str:
         if idx is None or not (0 <= idx < len(self._sections)):
             return ""
-        return self._sections[idx]["title"]
+        sec = self._sections[idx]
+        title = sec["title"]
+        sm = sec.get("start_measure")
+        em = sec.get("end_measure")
+        if sm is None or em is None:
+            return title
+        if em < sm:
+            em = sm
+        bars_word = "bars" if self._lang == "en" else "такты"
+        return f"{title} ({bars_word} {sm + 1}–{em + 1})"
 
     # --- События мыши: явный приоритет полосы секций над телом ---
 

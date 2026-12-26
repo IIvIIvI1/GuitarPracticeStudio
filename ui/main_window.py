@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 import time
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QDesktopServices, QFont
+from PySide6.QtGui import QActionGroup, QDesktopServices, QFont
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 
 from core.audio_out import AudioOut
 from core.builtin_demos import DEMO_CATALOG, create_builtin_demo_handle
+from core.count_in import clamp_count_in_bars, pulse_glyph
 from core.gp_importer import LazySongHandle, open_gp_file
 from core.models import Exercise, LoopRegion
 from core.perf_meter import PerfMeter
@@ -408,6 +409,14 @@ class MainWindow(QMainWindow):
         self.loop_m_start: int = 0
         self.loop_m_end: int = 3
         self.lead_in_bars: int = 0
+
+        # B5.4: отсчёт (Count-in) и умный разгон петли — дефолт 1 такт, клики, 1-й круг
+        ci_cfg = self.storage.load_count_in_settings()
+        self.count_in_bars: int = int(ci_cfg["count_in_bars"])
+        self.count_in_mode: str = str(ci_cfg["count_in_mode"])
+        self.count_in_loop_mode: str = str(ci_cfg["count_in_loop_mode"])
+        self.lead_in_bars = self.count_in_bars  # legacy-зеркало для Exercise.lead_in_bars
+        self.preroll_enabled = self.count_in_bars > 0 and self.count_in_loop_mode != "off"
 
         self._step_mode_active: bool = False
         self._pending_play: bool = False
@@ -971,6 +980,7 @@ class MainWindow(QMainWindow):
 
         self.pos_lbl.setText(self._safe_tr("ready_hint", "Готово", "Ready"))
         self._refresh_resume_button()
+        self.minimap.set_language(self.lang)
         self._sync_minimap_loop_visuals()
         self._update_mix_summary()
         self._update_speed_label()
@@ -1011,7 +1021,17 @@ class MainWindow(QMainWindow):
         idx_met = self.metro_mode_idx % 3
         mix_txt = self._safe_tr(mix_keys[idx_mix], mix_fb[idx_mix], mix_fb[idx_mix])
         met_txt = self._safe_tr(metro_keys[idx_met], met_fb[idx_met], met_fb[idx_met])
-        self.status_info_lbl.setText(f"{mix_txt} · {met_txt}{lp_txt}{sync_txt}")
+        ci_txt = ""
+        if self.count_in_bars > 0 and self.count_in_loop_mode != "off":
+            ci_fb = {
+                0: ("Отсчёт: Выкл", "Count-in: Off"),
+                1: ("Отсчёт: 1 такт", "Count-in: 1 bar"),
+                2: ("Отсчёт: 2 такта", "Count-in: 2 bars"),
+                4: ("Отсчёт: 4 такта", "Count-in: 4 bars"),
+            }
+            ci_ru, ci_en = ci_fb.get(self.count_in_bars, ("Отсчёт", "Count-in"))
+            ci_txt = f" · {self._safe_tr(f'count_in_bars_{self.count_in_bars}', ci_ru, ci_en)}"
+        self.status_info_lbl.setText(f"{mix_txt} · {met_txt}{ci_txt}{lp_txt}{sync_txt}")
 
     # --- Главное меню ⋯ ---
 
@@ -1090,11 +1110,6 @@ class MainWindow(QMainWindow):
     def _on_show_practice_menu(self) -> None:
         L = self.lang
         menu = QMenu(self)
-        a_lead = menu.addAction(self._safe_tr("chk_leadin", "С предотсчётом", "Lead-in bar"))
-        a_lead.setCheckable(True)
-        a_lead.setChecked(self.lead_in_bars > 0)
-        a_lead.toggled.connect(self._on_leadin_toggled)
-        menu.addSeparator()
         a_retry = menu.addAction(icon("rotate-ccw", "#f5eee6", 16), self._safe_tr("btn_retry", "Заново", "Retry"))
         a_retry.triggered.connect(self._on_retry_pass)
         a_mark = menu.addAction(icon("flag", "#fbbf24", 16), self._safe_tr("btn_mark", "Сложное место", "Mark hard spot"))
@@ -1148,10 +1163,59 @@ class MainWindow(QMainWindow):
         )
         a_metro.triggered.connect(self._on_cycle_metro_mode)
 
-        a_pre = menu.addAction(self._safe_tr("chk_preroll", "Отсчёт перед стартом", "Pre-roll before start"))
-        a_pre.setCheckable(True)
-        a_pre.setChecked(self.preroll_enabled)
-        a_pre.toggled.connect(self._on_preroll_toggled)
+        # B5.4: «Отсчёт и разгон» — длина 0/1/2/4 такта, клики или музыкальный разгон, повтор петли
+        ci_menu = menu.addMenu(
+            icon("timer", "#f5eee6", 16),
+            self._safe_tr("count_in_menu", "Отсчёт и разгон", "Count-in & pre-roll"),
+        )
+        bars_group = QActionGroup(ci_menu)
+        bars_group.setExclusive(True)
+        for key, ru_fb, en_fb, bars_val in (
+            ("count_in_bars_0", "Отсчёт: Выкл", "Count-in: Off", 0),
+            ("count_in_bars_1", "Отсчёт: 1 такт", "Count-in: 1 bar", 1),
+            ("count_in_bars_2", "Отсчёт: 2 такта", "Count-in: 2 bars", 2),
+            ("count_in_bars_4", "Отсчёт: 4 такта", "Count-in: 4 bars", 4),
+        ):
+            act = ci_menu.addAction(self._safe_tr(key, ru_fb, en_fb))
+            act.setCheckable(True)
+            act.setChecked(self.count_in_bars == bars_val)
+            bars_group.addAction(act)
+            act.triggered.connect(lambda _=False, b=bars_val: self._on_count_in_bars_selected(b))
+        ci_menu.addSeparator()
+        mode_group = QActionGroup(ci_menu)
+        mode_group.setExclusive(True)
+        for key, ru_fb, en_fb, mode_val in (
+            (
+                "count_in_mode_clicks",
+                "Режим: клики метронома",
+                "Mode: metronome clicks",
+                "clicks",
+            ),
+            (
+                "count_in_mode_preroll",
+                "Режим: музыкальный разгон (такт A − 1)",
+                "Mode: musical pre-roll (bar A − 1)",
+                "preroll",
+            ),
+        ):
+            act = ci_menu.addAction(self._safe_tr(key, ru_fb, en_fb))
+            act.setCheckable(True)
+            act.setChecked(self.count_in_mode == mode_val)
+            mode_group.addAction(act)
+            act.triggered.connect(lambda _=False, m=mode_val: self._on_count_in_mode_selected(m))
+        ci_menu.addSeparator()
+        loop_group = QActionGroup(ci_menu)
+        loop_group.setExclusive(True)
+        for key, ru_fb, en_fb, loop_val in (
+            ("count_in_loop_first", "Разгон только на 1-м круге", "Pre-roll on 1st pass only", "first"),
+            ("count_in_loop_every", "Разгон на каждом круге", "Pre-roll on every pass", "every"),
+            ("count_in_loop_off", "Без отсчёта", "No count-in", "off"),
+        ):
+            act = ci_menu.addAction(self._safe_tr(key, ru_fb, en_fb))
+            act.setCheckable(True)
+            act.setChecked(self.count_in_loop_mode == loop_val)
+            loop_group.addAction(act)
+            act.triggered.connect(lambda _=False, lm=loop_val: self._on_count_in_loop_selected(lm))
 
         wa = QWidgetAction(menu)
         w_box = QWidget()
@@ -1222,9 +1286,40 @@ class MainWindow(QMainWindow):
 
         menu.exec(self.btn_audio_menu.mapToGlobal(self.btn_audio_menu.rect().bottomLeft()))
 
-    def _on_preroll_toggled(self, checked: bool) -> None:
-        self.preroll_enabled = bool(checked)
+    # --- B5.4: отсчёт (Count-in) и умный разгон петли ---
+
+    def _save_count_in_settings(self) -> None:
+        try:
+            self.storage.save_count_in_settings(
+                self.count_in_bars, self.count_in_mode, self.count_in_loop_mode
+            )
+        except OSError:
+            pass
+
+    def _on_count_in_bars_selected(self, bars: int) -> None:
+        self.count_in_bars = clamp_count_in_bars(bars)
+        self.lead_in_bars = self.count_in_bars
+        self.preroll_enabled = self.count_in_bars > 0 and self.count_in_loop_mode != "off"
+        self._save_count_in_settings()
         self._apply_transport_settings()
+        self._update_mix_summary()
+
+    def _on_count_in_mode_selected(self, mode: str) -> None:
+        self.count_in_mode = "preroll" if mode == "preroll" else "clicks"
+        self._save_count_in_settings()
+        self._apply_transport_settings()
+        self._update_mix_summary()
+
+    def _on_count_in_loop_selected(self, loop_mode: str) -> None:
+        self.count_in_loop_mode = loop_mode if loop_mode in ("first", "every", "off") else "first"
+        self.preroll_enabled = self.count_in_bars > 0 and self.count_in_loop_mode != "off"
+        self._save_count_in_settings()
+        self._apply_transport_settings()
+        self._update_mix_summary()
+
+    def _on_preroll_toggled(self, checked: bool) -> None:
+        """Legacy-обёртка: вкл/выкл отсчёта переключателем (0 тактов / «Без отсчёта»)."""
+        self._on_count_in_loop_selected("first" if checked else "off")
 
     def _on_toggle_guitar_mode(self, active: bool) -> None:
         self.guitar_mode = bool(active)
@@ -1434,7 +1529,8 @@ class MainWindow(QMainWindow):
                 self.loop_m_start = self.segments[s_idx].get("measure_idx", 0)
                 self.loop_m_end = max(self.loop_m_start, self.segments[e_idx].get("measure_idx", 0))
                 self.loop_active = True
-                self.lead_in_bars = int(keep_exercise.lead_in_bars)
+                self.count_in_bars = clamp_count_in_bars(keep_exercise.lead_in_bars)
+                self.lead_in_bars = self.count_in_bars
                 self.reference_bpm = self._get_measure_bpm(self.loop_m_start)
                 self.target_bpm = max(20, min(260, int(keep_exercise.local_bpm)))
                 self.track_mix_mode = {"full": 0, "guide": 1, "minus": 2}.get(keep_exercise.part_mode, 0)
@@ -1494,9 +1590,9 @@ class MainWindow(QMainWindow):
             self.transport.update_mixer_channel(track_idx, volume, muted, solo)
 
     def _on_leadin_toggled(self, checked: bool) -> None:
-        self.lead_in_bars = 1 if checked else 0
+        """Legacy-обёртка: «подвод +1 такт» = 1 такт отсчёта (B5.4 — отдельный preroll)."""
+        self._on_count_in_bars_selected(1 if checked else 0)
         self._sync_minimap_loop_visuals()
-        self._apply_transport_settings()
 
     def _on_cycle_mix_mode(self) -> None:
         self.track_mix_mode = (self.track_mix_mode + 1) % 3
@@ -1529,11 +1625,12 @@ class MainWindow(QMainWindow):
         self.transport.target_track_idx = self.active_track_idx
         spd = max(0.10, min(2.5, self.target_bpm / float(max(20, self.reference_bpm))))
         song = self.song_handle.get_song()
-        pre_clicks = 4 if self.preroll_enabled else 0
+        # B5.4: отсчёт/разгон — отдельный preroll-буфер; петля = ровно [A..B] без сдвига назад
+        self.transport.set_count_in_settings(
+            self.count_in_bars, self.count_in_mode, self.count_in_loop_mode
+        )
         if self.loop_active:
-            eff_start = max(0, self.loop_m_start - self.lead_in_bars)
-            loop = self.transport.set_loop_measures(eff_start, self.loop_m_end, speed_factor=spd)
-            loop.pre_roll_clicks = pre_clicks
+            self.transport.set_loop_measures(self.loop_m_start, self.loop_m_end, speed_factor=spd)
         else:
             total = song.total_samples()
             old_loop = self.transport.loop
@@ -1545,7 +1642,7 @@ class MainWindow(QMainWindow):
                 and abs(self.transport.current_speed_factor - spd) < 1e-4
             )
             self.transport.loop = LoopRegion(
-                0, total, speed_factor=spd, ramp_step=0.05, pre_roll_clicks=pre_clicks
+                0, total, speed_factor=spd, ramp_step=0.05, pre_roll_clicks=0
             )
             self.transport.current_speed_factor = spd
             if not was_same_whole:
@@ -1869,6 +1966,7 @@ class MainWindow(QMainWindow):
         self.minimap.set_song_data(
             self.segments,
             sections_to_minimap(song, tr_obj, self.segments, self.sample_starts),
+            lang=self.lang,
         )
         if tr_obj.instrument_role == "drums":
             self.scrolltrack.set_string_labels(["1 BD", "2 SD", "3 HH", "4 OH", "5 T1", "6 T2"])
@@ -2095,8 +2193,7 @@ class MainWindow(QMainWindow):
                 self.scrolltrack_b.set_loop_zone(0.0, 0.0, False)
             return
 
-        eff_start = max(0, self.loop_m_start - self.lead_in_bars)
-        s_idx = next((i for i, s in enumerate(self.segments) if s.get("measure_idx", 0) >= eff_start), 0)
+        s_idx = next((i for i, s in enumerate(self.segments) if s.get("measure_idx", 0) >= self.loop_m_start), 0)
         e_idx = next(
             (i for i, s in enumerate(self.segments) if s.get("measure_idx", 0) > self.loop_m_end),
             len(self.segments),
@@ -2219,8 +2316,7 @@ class MainWindow(QMainWindow):
             return 999.0
         try:
             song = self.song_handle.get_song()
-            eff_start = max(0, self.loop_m_start - self.lead_in_bars)
-            s_idx = next((i for i, s in enumerate(self.segments) if s.get("measure_idx", 0) >= eff_start), 0)
+            s_idx = next((i for i, s in enumerate(self.segments) if s.get("measure_idx", 0) >= self.loop_m_start), 0)
             e_idx = next(
                 (i for i, s in enumerate(self.segments) if s.get("measure_idx", 0) > self.loop_m_end),
                 len(self.segments),
@@ -2574,12 +2670,18 @@ class MainWindow(QMainWindow):
 
         if self.transport.is_in_preroll:
             base_beat = self.beat_offsets[self.current_seg_idx] if self.beat_offsets else 0.0
-            lead_beat = base_beat + self.transport.preroll_beat_offset
+            offset_beats = self.transport.preroll_beat_offset
+            lead_beat = base_beat + offset_beats
             self.scrolltrack.set_position(lead_beat, eff_bpm, snap=False)
             if self.scrolltrack_b.isVisible():
                 self.scrolltrack_b.set_position(lead_beat, eff_bpm, snap=False)
-            beats_left = max(1, int(abs(self.transport.preroll_beat_offset)) + 1)
-            pre_txt = f"Count-in: {beats_left}…" if self.lang == "en" else f"Отсчёт: {beats_left}…"
+            hud_name = self._safe_tr("count_in_hud", "Отсчёт", "Count-in")
+            if self.transport.count_in_visual_pulse:
+                # B5.4: > 180 BPM — мягкий пульс ●/○ вместо мелькающих цифр
+                pre_txt = f"{hud_name} {pulse_glyph(offset_beats, self.transport.count_in_pulse_beats)}"
+            else:
+                beats_left = max(1, int(abs(offset_beats)) + 1)
+                pre_txt = f"{hud_name}: {beats_left}…"
             if self.pos_lbl.text() != pre_txt:
                 self.pos_lbl.setText(pre_txt)
             self._advance_frame_and_perf(now)
@@ -2665,7 +2767,7 @@ class MainWindow(QMainWindow):
         clean_txt = self._safe_tr("btn_clean", "Чисто", "Clean")
         self.btn_clean_pass.setText(f"{clean_txt} (0/2)")
         start_m = (
-            max(0, self.loop_m_start - self.lead_in_bars)
+            self.loop_m_start
             if self.loop_active
             else self.segments[self.current_seg_idx].get("measure_idx", 0)
         )
