@@ -37,8 +37,9 @@ from core.peak_envelope import DEFAULT_HOP, tab_onsets_from_segments
 from core.sync_map import SyncMap, SyncPoint
 from core.transport import Transport
 from ui.i18n import STRINGS
-from ui.main_window import MainWindow
+from ui.main_window import STUDIO_QSS, MainWindow
 from ui.widgets.minimap_widget import WIDGET_HEIGHT_SYNC, MinimapWidget
+from ui.widgets.mixer_widget import MixerWidget
 from ui.widgets.mp3_controls_widget import Mp3ControlsWidget
 from ui.widgets.sync_points_overlay import (
     SyncPointsOverlay,
@@ -192,16 +193,103 @@ class Mp3ControlsC34Tests(unittest.TestCase):
         self.assertTrue(self.widget.btn_check_junction.isEnabled())
 
     def test_language_ru_en(self):
+        # C3.4.1: компактная карточка — короткие подписи, полные названия в tooltip
         self.widget.set_language("ru")
-        self.assertEqual(self.widget.chk_sync.text(), "Синхронизация")
-        self.assertEqual(self.widget.btn_auto_align.text(), "Авто-подгон")
-        self.assertEqual(self.widget.btn_reset_sync.text(), "Сброс точек")
-        self.assertEqual(self.widget.btn_check_junction.text(), "Проверить стык")
+        self.assertEqual(self.widget.lbl_synth.text(), "Синт")
+        self.assertEqual(self.widget.lbl_mp3.text(), "Ориг")
+        self.assertEqual(self.widget.chk_sync.text(), "Синхр.")
+        self.assertEqual(self.widget.btn_auto_align.text(), "")
+        self.assertEqual(self.widget.btn_reset_sync.text(), "")
+        self.assertEqual(self.widget.btn_check_junction.text(), "")
+        self.assertIn("Авто-подгон", self.widget.btn_auto_align.toolTip())
+        self.assertIn("±15 с", self.widget.btn_auto_align.toolTip())
+        self.assertIn("Сброс точек", self.widget.btn_reset_sync.toolTip())
+        self.assertIn("Проверить стык", self.widget.btn_check_junction.toolTip())
         self.widget.set_language("en")
+        self.assertEqual(self.widget.lbl_synth.text(), "Synth")
+        self.assertEqual(self.widget.lbl_mp3.text(), "Orig")
         self.assertEqual(self.widget.chk_sync.text(), "Sync")
-        self.assertEqual(self.widget.btn_auto_align.text(), "Auto-fit")
-        self.assertEqual(self.widget.btn_reset_sync.text(), "Reset points")
-        self.assertEqual(self.widget.btn_check_junction.text(), "Check junction")
+        self.assertEqual(self.widget.btn_auto_align.text(), "")
+        self.assertIn("Auto-fit", self.widget.btn_auto_align.toolTip())
+        self.assertIn("Reset points", self.widget.btn_reset_sync.toolTip())
+        self.assertIn("Check junction", self.widget.btn_check_junction.toolTip())
+
+    def test_compact_height_and_layout(self):
+        """C3.4.1: карточка MP3 строго в 2 строки — высота ≤ 72 px."""
+        self.widget.set_language("ru")
+        self.assertLessEqual(
+            self.widget.sizeHint().height(),
+            72,
+            "sizeHint().height() карточки MP3 должен быть ≤ 72 px",
+        )
+        self.widget.set_loading(0.5)
+        self.assertLessEqual(
+            self.widget.sizeHint().height(),
+            72,
+            "с видимым прогрессом высота тоже ≤ 72 px",
+        )
+        self.assertLessEqual(self.widget.progress.height(), 4)
+        self.assertGreaterEqual(self.widget.balance_slider.width(), 80)
+        self.assertLessEqual(self.widget.balance_slider.width(), 90)
+        for btn in (
+            self.widget.btn_auto_align,
+            self.widget.btn_reset_sync,
+            self.widget.btn_check_junction,
+        ):
+            self.assertEqual(btn.text(), "", "иконные кнопки синхронизации без текста")
+            self.assertTrue(btn.toolTip(), "у иконной кнопки есть подробный tooltip")
+            self.assertFalse(btn.icon().isNull(), "у иконной кнопки есть иконка")
+
+
+class MixerCardLayoutC34Tests(unittest.TestCase):
+    """C3.4.1: карточка MP3 не обрезается и не перекрывается скроллбаром микшера."""
+
+    def setUp(self):
+        self.mixer = MixerWidget()
+        self.mixer.setStyleSheet(
+            STUDIO_QSS + "\nQScrollArea { background: transparent; border: none; }"
+        )
+        # Узкое окно -> гарантированно появляется горизонтальный скроллбар
+        self.mixer.resize(420, 84)
+        self.mixer.show()
+        _app.processEvents()
+
+    def tearDown(self):
+        self.mixer.hide()
+        self.mixer.deleteLater()
+
+    def test_mp3_card_width_in_range(self):
+        self.assertGreaterEqual(self.mixer._mp3_card.width(), 380)
+        self.assertLessEqual(self.mixer._mp3_card.width(), 410)
+
+    def test_card_fits_above_horizontal_scrollbar(self):
+        bar = self.mixer.horizontalScrollBar()
+        self.assertTrue(bar.isVisible(), "при узком окне горизонтальный скроллбар виден")
+        viewport_h = self.mixer.viewport().height()
+        self.assertLessEqual(
+            self.mixer._mp3_card.geometry().bottom(),
+            viewport_h,
+            "карточка MP3 не заходит на горизонтальный скроллбар",
+        )
+        panel = self.mixer.mp3_panel
+        panel.set_loading(0.5)
+        _app.processEvents()
+        self.assertGreaterEqual(
+            panel.height(),
+            panel.sizeHint().height(),
+            "панель MP3 целиком помещается в карточку (с прогрессом)",
+        )
+        self.assertGreaterEqual(
+            self.mixer._mp3_card.height(),
+            panel.sizeHint().height() + 10,
+            "в карточке хватает места с учётом полей",
+        )
+
+    def test_mixer_height_has_headroom(self):
+        # 84 px: даже без QSS-скроллбара (15 px системного) хватает на 2 строки
+        self.assertGreaterEqual(self.mixer.height(), 84)
+        panel = self.mixer.mp3_panel
+        self.assertLessEqual(panel.sizeHint().height(), self.mixer.height() - 15 - 12)
 
 
 class _FakeTransportC34:
@@ -581,6 +669,10 @@ class SyncC34I18nTests(unittest.TestCase):
         "sync_point_tooltip",
         "sync_bar_short",
         "sync_auto_offset_hint",
+        "mp3_synth_short",
+        "mp3_orig_short",
+        "mp3_sync_short",
+        "mp3_check_junction_hint",
     )
 
     def test_i18n_keys_ru_en(self):

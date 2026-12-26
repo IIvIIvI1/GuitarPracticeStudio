@@ -97,6 +97,11 @@ STRINGS: dict[str, dict[str, str]] = {
         "sync_steps": "1. Нажмите «Авто-подгон» или совместите 1-й такт с началом музыки. 2. При расхождении темпа поставьте точку на такте и подтяните волну MP3",
         "sync_point_tooltip": "Такт {0} ({1}) ↔ MP3 {2}",
         "sync_bar_short": "Т.{0}",
+        # C3.4.1: компактная карточка MP3 в микшере (короткие подписи + tooltip)
+        "mp3_synth_short": "Синт",
+        "mp3_orig_short": "Ориг",
+        "mp3_sync_short": "Синхр.",
+        "mp3_check_junction_hint": "Запустить воспроизведение с опорной точки",
         # C3.2: каподастр (подпись на грифе)
         "capo_badge": "Капо {0}",
         # C3: транспонирование (только звук, табы не меняются)
@@ -199,6 +204,11 @@ STRINGS: dict[str, dict[str, str]] = {
         "sync_steps": "1. Press “Auto-fit” or align bar 1 with the music start. 2. If the tempo drifts, place a point on the bar and drag the MP3 wave",
         "sync_point_tooltip": "Bar {0} ({1}) ↔ MP3 {2}",
         "sync_bar_short": "B.{0}",
+        # C3.4.1: compact MP3 card in the mixer (short labels + tooltip)
+        "mp3_synth_short": "Synth",
+        "mp3_orig_short": "Orig",
+        "mp3_sync_short": "Sync",
+        "mp3_check_junction_hint": "Play from the selected sync point",
         # C3.2: capo badge on the fretboard
         "capo_badge": "Capo {0}",
         # C3: transpose (audio only, tabs stay unchanged)

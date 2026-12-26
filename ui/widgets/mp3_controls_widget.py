@@ -1,9 +1,17 @@
-"""C1: контролы привязки MP3/WAV и баланса «Синтезатор ↔ Оригинал».
+"""C1/C3.4.1: компактные контролы привязки MP3/WAV, баланса и синхронизации.
 
-Все подписи и статусы берутся только из ui/i18n.py (ключи mp3_*) через tr();
-цвета — из палитры STUDIO_QSS (#f5eee6 текст, #fca5a5 ошибка, #10b981 акцент).
-Виджет не знает про Transport: он эмитит сигналы, а MainWindow связывает их
-с Transport.attach_mp3 / detach_mp3 / Mp3Mixer.set_*_gain.
+Карточка микшера строго в 2 строки (sizeHint().height() ≈ 48–54 px), чтобы
+совпадать по высоте с карточками треков и «Строя» и не перекрываться
+горизонтальным скроллбаром QScrollArea микшера:
+  * строка 1 — «Загрузить MP3…» + статус + корзина, под ней QProgressBar 4 px;
+  * строка 2 — «Синт» / слайдер 84 px / «Ориг» + «Синхр.» + иконные кнопки
+    «Авто-подгон» (target), «Сброс точек» (rotate-ccw), «Проверить стык» (play).
+
+Все подписи и статусы берутся только из ui/i18n.py (ключи mp3_* / sync_*)
+через tr(); цвета — из палитры STUDIO_QSS (#f5eee6 текст, #fca5a5 ошибка,
+#10b981 акцент). Виджет не знает про Transport: он эмитит сигналы, а
+MainWindow связывает их с Transport.attach_mp3 / detach_mp3 /
+Mp3Mixer.set_*_gain / синхронизацией.
 """
 
 from __future__ import annotations
@@ -16,6 +24,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QSlider,
     QVBoxLayout,
     QWidget,
@@ -26,6 +35,15 @@ from ui.icons import icon
 
 MP3_FILTER = "Аудио (*.mp3 *.wav *.flac *.ogg);;All files (*.*)"
 DEFAULT_GAIN = 0.85
+
+# C3.4.1: компактная вёрстка карточки MP3 (общий QSS даёт кнопкам 34 px)
+COMPACT_BTN_QSS = "QPushButton { padding: 1px 6px; min-height: 0px; }"
+ICON_BTN_QSS = "QPushButton { padding: 0px; min-height: 0px; }"
+COMPACT_ROW_H = 24        # высота строки 1 (кнопка «Загрузить MP3…»)
+ICON_BTN_W = 24           # иконные кнопки (как M/S в карточках треков)
+ICON_BTN_H = 22
+SLIDER_W = 84             # ширина слайдера баланса («Синт» ↔ «Ориг»)
+PROGRESS_H = 4            # тонкая полоса загрузки
 
 # Запасные тексты (если ключ i18n отсутствует) — только ru/en, без raw-ключей в UI.
 _STATUS_FALLBACK = {
@@ -69,24 +87,31 @@ class Mp3ControlsWidget(QWidget):
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
-        root.setSpacing(3)
+        root.setSpacing(2)
 
+        # --- Строка 1: загрузка / статус / удаление + тонкий прогресс ---
         row1 = QHBoxLayout()
         row1.setSpacing(6)
         self.btn_load = QPushButton()
         self.btn_load.setFocusPolicy(Qt.NoFocus)
         self.btn_load.setIcon(icon("upload", "#f5eee6", 14))
+        self.btn_load.setStyleSheet(COMPACT_BTN_QSS)
+        self.btn_load.setFixedHeight(COMPACT_ROW_H)
         self.btn_load.clicked.connect(self._on_pick_file)
         row1.addWidget(self.btn_load)
 
         self.lbl_status = QLabel("")
         self.lbl_status.setProperty("class", "Muted")
-        self.lbl_status.setMinimumWidth(96)
+        self.lbl_status.setMinimumWidth(60)
+        # C3.4.1: длинный текст ошибки не должен раздувать ширину карточки/микшера
+        self.lbl_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         row1.addWidget(self.lbl_status, 1)
 
         self.btn_remove = QPushButton()
         self.btn_remove.setFocusPolicy(Qt.NoFocus)
         self.btn_remove.setIcon(icon("trash", "#fca5a5", 14))
+        self.btn_remove.setFixedSize(ICON_BTN_W, ICON_BTN_H)
+        self.btn_remove.setStyleSheet(ICON_BTN_QSS)
         self.btn_remove.clicked.connect(lambda _=False: self.mp3_remove_requested.emit())
         row1.addWidget(self.btn_remove)
         root.addLayout(row1)
@@ -94,10 +119,11 @@ class Mp3ControlsWidget(QWidget):
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setTextVisible(False)
-        self.progress.setFixedHeight(4)
+        self.progress.setFixedHeight(PROGRESS_H)
         self.progress.setVisible(False)
         root.addWidget(self.progress)
 
+        # --- Строка 2: баланс «Синт ↔ Ориг» + компактная синхронизация ---
         row2 = QHBoxLayout()
         row2.setSpacing(6)
         self.lbl_synth = QLabel()
@@ -107,44 +133,50 @@ class Mp3ControlsWidget(QWidget):
         self.balance_slider = QSlider(Qt.Horizontal)
         self.balance_slider.setRange(0, 100)
         self.balance_slider.setValue(50)
+        self.balance_slider.setFixedWidth(SLIDER_W)
         self.balance_slider.setFocusPolicy(Qt.NoFocus)
         self.balance_slider.valueChanged.connect(self._on_slider_changed)
-        row2.addWidget(self.balance_slider, 1)
+        row2.addWidget(self.balance_slider)
 
         self.lbl_mp3 = QLabel()
         self.lbl_mp3.setProperty("class", "Muted")
         row2.addWidget(self.lbl_mp3)
-        root.addLayout(row2)
 
-        # C3.4: прямые действия синхронизации MP3
-        row3 = QHBoxLayout()
-        row3.setSpacing(6)
+        # C3.4: «Синхр.» + иконные кнопки (подробные подсказки — в tooltip)
         self.chk_sync = QCheckBox()
         self.chk_sync.setFocusPolicy(Qt.NoFocus)
         self.chk_sync.toggled.connect(self._on_sync_toggled)
-        row3.addWidget(self.chk_sync)
-        row3.addStretch(1)
+        row2.addWidget(self.chk_sync)
+
         self.btn_auto_align = QPushButton()
         self.btn_auto_align.setFocusPolicy(Qt.NoFocus)
         self.btn_auto_align.setIcon(icon("target", "#10b981", 14))
-        self.btn_auto_align.clicked.connect(lambda _=False: self.sync_auto_align_requested.emit())
-        row3.addWidget(self.btn_auto_align)
-        root.addLayout(row3)
+        self.btn_auto_align.setFixedSize(ICON_BTN_W, ICON_BTN_H)
+        self.btn_auto_align.setStyleSheet(ICON_BTN_QSS)
+        self.btn_auto_align.clicked.connect(
+            lambda _=False: self.sync_auto_align_requested.emit()
+        )
+        row2.addWidget(self.btn_auto_align)
 
-        row4 = QHBoxLayout()
-        row4.setSpacing(6)
         self.btn_reset_sync = QPushButton()
         self.btn_reset_sync.setFocusPolicy(Qt.NoFocus)
         self.btn_reset_sync.setIcon(icon("rotate-ccw", "#f5eee6", 14))
+        self.btn_reset_sync.setFixedSize(ICON_BTN_W, ICON_BTN_H)
+        self.btn_reset_sync.setStyleSheet(ICON_BTN_QSS)
         self.btn_reset_sync.clicked.connect(lambda _=False: self.sync_reset_requested.emit())
-        row4.addWidget(self.btn_reset_sync)
-        row4.addStretch(1)
+        row2.addWidget(self.btn_reset_sync)
+
         self.btn_check_junction = QPushButton()
         self.btn_check_junction.setFocusPolicy(Qt.NoFocus)
         self.btn_check_junction.setIcon(icon("play", "#10b981", 14))
-        self.btn_check_junction.clicked.connect(lambda _=False: self.sync_check_requested.emit())
-        row4.addWidget(self.btn_check_junction)
-        root.addLayout(row4)
+        self.btn_check_junction.setFixedSize(ICON_BTN_W, ICON_BTN_H)
+        self.btn_check_junction.setStyleSheet(ICON_BTN_QSS)
+        self.btn_check_junction.clicked.connect(
+            lambda _=False: self.sync_check_requested.emit()
+        )
+        row2.addWidget(self.btn_check_junction)
+        row2.addStretch(1)
+        root.addLayout(row2)
 
         self.set_language("ru")
         self.set_no_mp3()
@@ -162,13 +194,16 @@ class Mp3ControlsWidget(QWidget):
         self._lang = "en" if str(lang or "").strip().lower().startswith("en") else "ru"
         self.btn_load.setText(self._tr("mp3_load_btn", "Загрузить MP3…", "Load MP3…"))
         self.btn_remove.setToolTip(self._tr("mp3_remove_btn", "Убрать MP3", "Remove MP3"))
-        self.lbl_synth.setText(self._tr("mp3_balance_synth", "Синтезатор", "Synth"))
-        self.lbl_mp3.setText(self._tr("mp3_balance_mp3", "Оригинал", "Original"))
+        # C3.4.1: короткие подписи баланса («Синт» / «Ориг»), полные — в tooltip
+        self.lbl_synth.setText(self._tr("mp3_synth_short", "Синт", "Synth"))
+        self.lbl_mp3.setText(self._tr("mp3_orig_short", "Ориг", "Orig"))
+        self.lbl_synth.setToolTip(self._tr("mp3_balance_synth", "Синтезатор", "Synth"))
+        self.lbl_mp3.setToolTip(self._tr("mp3_balance_mp3", "Оригинал", "Original"))
         self.balance_slider.setToolTip(
             self._tr("mp3_menu_title", "MP3 / оригинал", "MP3 / original")
         )
-        # C3.4: подписи и подсказки кнопок синхронизации
-        self.chk_sync.setText(self._tr("mp3_sync_btn", "Синхронизация", "Sync"))
+        # C3.4.1: «Синхр.» + иконные кнопки с подробными tooltip
+        self.chk_sync.setText(self._tr("mp3_sync_short", "Синхр.", "Sync"))
         self.chk_sync.setToolTip(
             self._tr(
                 "sync_menu_toggle",
@@ -176,34 +211,30 @@ class Mp3ControlsWidget(QWidget):
                 "Edit sync points",
             )
         )
-        self.btn_auto_align.setText(self._tr("mp3_auto_fit_btn", "Авто-подгон", "Auto-fit"))
-        self.btn_auto_align.setToolTip(
-            self._tr(
-                "sync_auto_offset_hint",
-                "Найти сдвиг по пикам атак (±15 с)",
-                "Align by attack peaks (±15 s)",
-            )
+        auto_name = self._tr("mp3_auto_fit_btn", "Авто-подгон", "Auto-fit")
+        auto_hint = self._tr(
+            "sync_auto_offset_hint",
+            "Найти сдвиг по пикам атак (±15 с)",
+            "Align by attack peaks (±15 s)",
         )
-        self.btn_reset_sync.setText(
-            self._tr("mp3_sync_reset_btn", "Сброс точек", "Reset points")
+        self.btn_auto_align.setText("")
+        self.btn_auto_align.setToolTip(f"{auto_name}: {auto_hint}")
+        reset_name = self._tr("mp3_sync_reset_btn", "Сброс точек", "Reset points")
+        reset_hint = self._tr(
+            "sync_menu_reset",
+            "Сбросить точки синхронизации",
+            "Reset sync points",
         )
-        self.btn_reset_sync.setToolTip(
-            self._tr(
-                "sync_menu_reset",
-                "Сбросить точки синхронизации",
-                "Reset sync points",
-            )
+        self.btn_reset_sync.setText("")
+        self.btn_reset_sync.setToolTip(f"{reset_name}: {reset_hint}")
+        check_name = self._tr("mp3_check_junction_btn", "Проверить стык", "Check junction")
+        check_hint = self._tr(
+            "mp3_check_junction_hint",
+            "Запустить воспроизведение с опорной точки",
+            "Play from the selected sync point",
         )
-        self.btn_check_junction.setText(
-            self._tr("mp3_check_junction_btn", "Проверить стык", "Check junction")
-        )
-        self.btn_check_junction.setToolTip(
-            self._tr(
-                "mp3_check_junction_btn",
-                "Проверить стык",
-                "Check junction",
-            )
-        )
+        self.btn_check_junction.setText("")
+        self.btn_check_junction.setToolTip(f"{check_name}: {check_hint}")
         self._refresh_status()
 
     # --- C3.4: прямые кнопки синхронизации MP3 ---
@@ -241,6 +272,7 @@ class Mp3ControlsWidget(QWidget):
         if self._status_extra:
             text = "{0} · {1}".format(text, self._status_extra)
         self.lbl_status.setText(text)
+        self.lbl_status.setToolTip(text)
         self.lbl_status.setStyleSheet("color: #fca5a5;" if self._error else "")
 
     def set_loading(self, progress: float) -> None:

@@ -25,7 +25,9 @@ class MixerWidget(QScrollArea):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self.setWidgetResizable(True)
-        self.setFixedHeight(78)
+        # C3.4.1: 84 px — с горизонтальным скроллбаром (8 px QSS) остаётся 76 px,
+        # чего хватает на 2-строчную карточку MP3 (≈ 54 px + поля) без обрезки
+        self.setFixedHeight(84)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setStyleSheet("QScrollArea { background: transparent; border: none; }")
@@ -44,7 +46,8 @@ class MixerWidget(QScrollArea):
         # C1: карточка MP3/оригинал живёт слева и НЕ пересоздаётся в set_tracks()
         self._mp3_card = QFrame()
         self._mp3_card.setProperty("class", "DockCard")
-        self._mp3_card.setFixedWidth(292)
+        # C3.4.1: широкая карточка 400 px — 2 компактные строки без переносов
+        self._mp3_card.setFixedWidth(400)
         ml = QVBoxLayout(self._mp3_card)
         ml.setContentsMargins(8, 5, 8, 5)
         ml.setSpacing(2)
