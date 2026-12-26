@@ -79,10 +79,21 @@ class AudioOut:
 
         self._stream: sd.OutputStream | None = None
         self._is_running: bool = False
+        self._lifecycle_lock = threading.RLock()
 
     @property
     def is_running(self) -> bool:
         return self._is_running
+
+    def _stream_alive(self) -> bool:
+        """True, если физический поток PortAudio ещё жив (даже если он пишет тишину)."""
+        st = self._stream
+        if st is None:
+            return False
+        try:
+            return bool(st.active)
+        except Exception:
+            return True
 
     def set_track_gains(self, gains: list[float]) -> None:
         """Мгновенно обновляет громкости всех дорожек без пересборки буферов."""
@@ -163,6 +174,13 @@ class AudioOut:
         if status.output_underflow:
             self.underrun_count += 1
 
+        # ИНВАРИАНТ: звук идёт ТОЛЬКО когда транспорт запущен (start() -> is_running=True).
+        # Пока транспорт остановлен, живой поток обязан писать тишину, даже если seek
+        # или пересборка буфера передвинули курсоры.
+        if not self._is_running:
+            outdata.fill(0.0)
+            return
+
         if not self._lock.acquire(blocking=False):
             outdata.fill(0.0)
             return
@@ -234,26 +252,49 @@ class AudioOut:
         return False, orig_pos, self.loops_completed
 
     def start(self) -> None:
-        if self._is_running:
-            return
-        self._stream = sd.OutputStream(
-            device=self.device_index,
-            samplerate=self.sample_rate,
-            channels=2,
-            dtype="float32",
-            blocksize=self.blocksize,
-            callback=self._audio_callback,
-        )
-        lat_sec = float(getattr(self._stream, "latency", 0.0) or 0.0)
-        self.hw_latency_samples = max(0, int(round(lat_sec * self.sample_rate)))
-        self._is_running = True
-        self._stream.start()
+        """Идемпотентный старт: в любой момент времени живёт ровно один OutputStream."""
+        with self._lifecycle_lock:
+            if self._stream_alive():
+                # Поток уже создан (например, после естественного конца трека):
+                # просто разрешаем звук - второй поток НЕ создаём.
+                self._is_running = True
+                return
+            self._close_stream()
+            self._stream = sd.OutputStream(
+                device=self.device_index,
+                samplerate=self.sample_rate,
+                channels=2,
+                dtype="float32",
+                blocksize=self.blocksize,
+                callback=self._audio_callback,
+            )
+            lat_sec = float(getattr(self._stream, "latency", 0.0) or 0.0)
+            self.hw_latency_samples = max(0, int(round(lat_sec * self.sample_rate)))
+            self._is_running = True
+            try:
+                self._stream.start()
+            except Exception:
+                self._close_stream()
+                raise
 
     def stop(self) -> None:
+        """Идемпотентная остановка: глушим звук и закрываем поток (можно звать всегда)."""
+        with self._lifecycle_lock:
+            with self._lock:
+                self._is_running = False
+            self._close_stream()
+
+    def _close_stream(self) -> None:
         self._is_running = False
-        if self._stream is not None:
-            try:
-                self._stream.stop()
-                self._stream.close()
-            finally:
-                self._stream = None
+        st = self._stream
+        self._stream = None
+        if st is None:
+            return
+        try:
+            st.stop()
+        except Exception:
+            pass
+        try:
+            st.close()
+        except Exception:
+            pass

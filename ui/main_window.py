@@ -1391,7 +1391,9 @@ class MainWindow(QMainWindow):
     # --- Открытие таба ---
 
     def _open_tab_path(self, path: str, keep_exercise: Exercise | None = None) -> None:
-        if self.transport and self.transport.is_playing:
+        if self.transport is not None:
+            # Останавливаем и закрываем аудиопоток: старый Transport не должен публиковать
+            # буферы старой песни в общий AudioOut после загрузки новой.
             self._stop_playback()
         try:
             self.song_handle = open_gp_file(path, sample_rate=self.audio_out.sample_rate)
@@ -1657,7 +1659,7 @@ class MainWindow(QMainWindow):
         if dlg.exec() != QDialog.Accepted:
             return
         if dlg.installed_bank_path:
-            if self.transport and self.transport.is_playing:
+            if self.transport is not None:
                 self._stop_playback()
             self.synth.set_user_bank(dlg.installed_bank_path)
             if self.transport is not None:
@@ -1665,8 +1667,9 @@ class MainWindow(QMainWindow):
         if dlg.selected_device:
             dev_name, api_name, _sr = dlg.selected_device
             if dev_name != self.audio_cfg.get("device_name") or api_name != self.audio_cfg.get("hostapi"):
-                if self.transport and self.transport.is_playing:
+                if self.transport is not None:
                     self._stop_playback()
+                self.audio_out.stop()  # страховка: старый OutputStream не должен остаться живым
                 bs = int(self.audio_cfg.get("blocksize", 512))
                 self.audio_out = AudioOut(device_name=dev_name, blocksize=bs, hostapi=api_name)
                 self.storage.save_audio_settings(dev_name, api_name, self.audio_out.sample_rate, bs)
@@ -1729,7 +1732,7 @@ class MainWindow(QMainWindow):
         menu.exec(self.btn_demos.mapToGlobal(self.btn_demos.rect().bottomLeft()))
 
     def _load_builtin_demo(self, demo_id: str) -> None:
-        if self.transport and self.transport.is_playing:
+        if self.transport is not None:
             self._stop_playback()
         self.song_handle = create_builtin_demo_handle(demo_id, sample_rate=self.audio_out.sample_rate)
         self.current_tab_path = ""
@@ -2455,9 +2458,11 @@ class MainWindow(QMainWindow):
             if self.scrolltrack_b.isVisible():
                 self.scrolltrack_b.set_position(cur_b, self.target_bpm, snap=True)
             self.transport.play()
-            self._play_ui_active = True
-            self._set_play_button_visual(True)
-            self.perf.begin(time.perf_counter())
+            is_playing = self.transport.is_playing
+            self._play_ui_active = is_playing
+            self._set_play_button_visual(is_playing)
+            if is_playing:
+                self.perf.begin(time.perf_counter())
             self._sync_ui_timer()
 
     def _stop_playback(self) -> None:
@@ -2469,7 +2474,9 @@ class MainWindow(QMainWindow):
         self.scrolltrack.stop()
         if self.scrolltrack_b.isVisible():
             self.scrolltrack_b.stop()
-        if self.transport is not None and self.transport.is_playing:
+        if self.transport is not None:
+            # Инвариант: остановка всегда закрывает аудиопоток (stop() идемпотентен),
+            # даже если трек уже доиграл сам и is_playing успел стать False.
             self.transport.stop()
 
         if was_step and self.loop_active:

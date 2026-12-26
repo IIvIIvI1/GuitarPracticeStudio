@@ -427,16 +427,17 @@ class Transport:
                 if callable(on_done):
                     on_done()
             finally:
-                if self._build_gen == gen:
-                    self._is_rebuilding_buffer = False
-                    if self._rebuild_pending:
-                        self._rebuild_pending = False
-                        args = self._pending_rebuild_args
-                        self._pending_rebuild_args = None
-                        if args:
-                            self._rebuild_playback_buffer_async(args[0], args[1], args[2])
-                        else:
-                            self._rebuild_playback_buffer_async(True, False)
+                # Флаг пересборки снимаем ВСЕГДА: stop()/новая песня/play() увеличивают
+                # _build_gen, иначе транспорт навсегда залипнет в «подготовке звука».
+                self._is_rebuilding_buffer = False
+                if self._rebuild_pending:
+                    self._rebuild_pending = False
+                    args = self._pending_rebuild_args
+                    self._pending_rebuild_args = None
+                    if args:
+                        self._rebuild_playback_buffer_async(args[0], args[1], args[2])
+                    else:
+                        self._rebuild_playback_buffer_async(True, False)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -484,12 +485,16 @@ class Transport:
             self.audio.seek_in_buffer(clamped)
 
     def preview_segment_notes(self, sample_start: int, duration_samples: int) -> None:
-        if not self._is_playing and self._tracks_ready:
+        """Только переносит позицию. Звук НЕ запускает: единственный вход в звук - play()."""
+        if not self._is_playing and not self.audio.is_running and self._tracks_ready:
             self.seek_to_sample(sample_start)
 
     def play(self) -> None:
-        if self._is_playing or not self._tracks_ready:
+        if self._is_playing or self.audio.is_running or not self._tracks_ready:
             return
+        # Отменяем любую незавершённую фоновую пересборку буфера: play() собирает
+        # буфер синхронно сам, и старый воркер не должен публиковать позицию во время игры.
+        self._build_gen += 1
         song = self.song_handle.get_song()
         total = song.total_samples()
         if total <= 0:
@@ -526,8 +531,8 @@ class Transport:
             target_orig_sample=None,
             metro_buf=metro_buf,
         )
-        self._is_playing = True
         self.audio.start()
+        self._is_playing = True
 
     def stop(self) -> None:
         self._build_gen += 1
