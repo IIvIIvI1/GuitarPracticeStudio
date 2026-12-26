@@ -24,6 +24,7 @@ from core.gp_importer import LazySongHandle
 from core.models import LoopRegion, PracticeSession, Song
 from core.mp3_loader import Mp3LoadResult, Mp3Loader
 from core.mp3_mixer import Mp3Mixer
+from core.mp3_resampler import resample_mp3_by_sync_map
 from core.sync_map import SyncMap, compute_timeline_sha256
 from core.synth_engine import SynthEngine, render_metronome_click, render_stick_click
 from core.time_stretch import (
@@ -131,6 +132,13 @@ class Transport:
         self._mp3_binding: Mp3Binding | None = None
         self._mp3_result: Mp3LoadResult | None = None
         self._mp3_pending_gen: int = 0
+        # C2: _mp3_raw_buf — как декодирован Mp3Loader; _mp3_buf — то, что реально
+        # играет (либо raw при identity-карте, либо выровненный по SyncMap буфер).
+        # _mp3_sync_gen растёт при каждой правке карты/сдвига и отменяет фоновый
+        # ресемплинг; _mp3_gen по-прежнему растёт ТОЛЬКО в attach/detach/release.
+        self._mp3_raw_buf: np.ndarray | None = None
+        self._mp3_aligned: bool = False
+        self._mp3_sync_gen: int = 0
         self._sync_map = SyncMap()
         self._tab_mp3_store: TabMp3Store | None = (
             TabMp3Store(storage_dir) if storage_dir else None
@@ -266,6 +274,27 @@ class Transport:
         return float(getattr(res, "duration_seconds", 0.0) or 0.0) if res is not None else 0.0
 
     @property
+    def mp3_duration_samples(self) -> int:
+        """C2: длина декодированного MP3 в сэмплах (для редактора точек)."""
+        buf = self._mp3_raw_buf if self._mp3_raw_buf is not None else self._mp3_buf
+        if buf is None:
+            return 0
+        try:
+            return int(buf.shape[0])
+        except Exception:
+            return 0
+
+    @property
+    def sync_map(self) -> SyncMap:
+        """C2: текущая карта опорных точек синхронизации (только чтение)."""
+        return self._sync_map
+
+    @property
+    def mp3_aligned_by_sync_map(self) -> bool:
+        """C2: True, если играет выровненный по карте буфер (снимок identity)."""
+        return bool(self._mp3_aligned)
+
+    @property
     def preroll_mutes_mp3(self) -> bool:
         """C1: контракт Count-in — во время отсчёта/разгона MP3 молчит."""
         return True
@@ -311,11 +340,14 @@ class Transport:
     def _mp3_affine(self, sr: int) -> tuple[float, int]:
         """Аффинное приближение карты синхронизации: mp3 = intercept + tab * slope.
 
+        C2: если играет выровненный по SyncMap буфер (карта «запечена» в аудио
+        через core/mp3_resampler.py), отображение «табулатура -> буфер» —
+        чистая identity: slope = 1.0, intercept = 0 (mp3_offset_samples тоже
+        запечён при выравнивании как tab_offset).
         C1: SyncMap пустая (identity) -> slope = 1.0, intercept = mp3_offset_samples.
-        КОНТРАКТ: снимок (buf, slope, intercept) рассчитан на буфер MP3, УЖЕ
-        выровненный по сетке табулатуры; в C2 это обеспечит core/mp3_resampler.py
-        (после ресемплинга карта снова identity и аффинность остаётся точной).
         """
+        if self._mp3_aligned:
+            return 1.0, 0
         off = self._offsets.mp3_offset_samples(sr)
         try:
             total = max(1, int(self.song_handle.get_song().total_samples()))
@@ -340,6 +372,97 @@ class Transport:
             setter((buf, float(slope), int(intercept)))
         except Exception:
             pass
+
+    # --- C2: карта опорных точек синхронизации ---
+
+    def set_sync_map(self, sync_map, persist: bool = True) -> bool:
+        """C2: обновляет карту опорных точек синхронизации.
+
+        Файл MP3 НЕ перечитывается (_mp3_gen не растёт): при двух и более точках
+        в фоне пересобирается выровненный буфер (отмена по _mp3_gen/_mp3_sync_gen),
+        после чего аффинный снимок в AudioOut снова точный (slope = 1.0, intercept = 0).
+        Карта сохраняется в TabMp3Store (storage/tab_mp3.json).
+        """
+        if isinstance(sync_map, SyncMap):
+            normalized = SyncMap.from_dict(sync_map.to_dict())
+        elif isinstance(sync_map, dict):
+            normalized = SyncMap.from_dict(sync_map)
+        else:
+            normalized = SyncMap()
+        with self._mp3_lock:
+            self._sync_map = normalized
+            self._mp3_sync_gen += 1
+            binding = self._mp3_binding
+            if binding is not None:
+                binding.sync_map = normalized.to_dict()
+                if persist:
+                    src_sha, tl_sha = self._song_keys()
+                    store = self._get_mp3_store()
+                    if store is not None and src_sha and tl_sha:
+                        store.set_binding(src_sha, tl_sha, binding)
+        self._publish_mp3_state()
+        self._rebuild_mp3_sync_async()
+        return True
+
+    def _rebuild_mp3_sync_async(self) -> None:
+        """C2: фоновое выравнивание MP3 по SyncMap (отмена по _mp3_gen/_mp3_sync_gen).
+
+        Менее двух точек — карта identity: играет исходный декодированный буфер.
+        Иначе resample_mp3_by_sync_map строит буфер длиной песни, где
+        aligned[t] = raw[sync_map.tab_to_mp3(t + mp3_offset_samples)]; после этого
+        позиция MP3 линейна по позиции табулатуры (slope = 1.0, intercept = 0).
+        """
+        raw = self._mp3_raw_buf
+        if raw is None:
+            return
+        with self._mp3_lock:
+            gen = self._mp3_gen
+            sync_gen = self._mp3_sync_gen
+            smap = SyncMap.from_dict(self._sync_map.to_dict())
+            sr = self._sample_rate()
+            off = int(self._offsets.mp3_offset_samples(sr))
+
+        if len(smap) < 2:
+            with self._mp3_lock:
+                if self._mp3_gen != gen:
+                    return
+                self._mp3_buf = raw
+                self._mp3_aligned = False
+            self._publish_mp3_state()
+            return
+
+        try:
+            total = int(self.song_handle.get_song().total_samples())
+        except Exception:
+            return
+        if total <= 0:
+            return
+
+        def _cancelled() -> bool:
+            return self._mp3_gen != gen or self._mp3_sync_gen != sync_gen
+
+        def _worker():
+            try:
+                aligned = resample_mp3_by_sync_map(
+                    raw,
+                    smap,
+                    total,
+                    sample_rate=sr,
+                    is_cancelled=_cancelled,
+                    tab_offset=off,
+                )
+            except Exception:
+                return
+            if aligned is None or int(getattr(aligned, "shape", (0,))[0]) <= 0:
+                return
+            with self._mp3_lock:
+                if self._mp3_gen != gen or self._mp3_sync_gen != sync_gen:
+                    return  # отменено: остаётся прежний буфер
+                self._mp3_buf = aligned
+                self._mp3_aligned = True
+            self._publish_mp3_state()
+
+        threading.Thread(target=_worker, daemon=True, name="Mp3SyncRebuild").start()
 
     def attach_mp3(self, mp3_path, mp3_offset_ms: int = 0) -> bool:
         """C1: привязывает MP3/WAV к песне и запускает фоновое декодирование."""
@@ -386,6 +509,7 @@ class Transport:
         """C1: отвязывает MP3, освобождает буфер и удаляет привязку из хранилища."""
         with self._mp3_lock:
             self._mp3_gen += 1
+            self._mp3_sync_gen += 1
             self._mp3_pending_gen = self._mp3_gen
             try:
                 self._mp3_loader.cancel()
@@ -393,6 +517,8 @@ class Transport:
             except Exception:
                 pass
             self._mp3_buf = None
+            self._mp3_raw_buf = None
+            self._mp3_aligned = False
             self._mp3_result = None
             self._mp3_binding = None
             self._sync_map = SyncMap()
@@ -403,9 +529,14 @@ class Transport:
         self._publish_mp3_state()
 
     def set_mp3_offset(self, offset_ms: int) -> None:
-        """C1: сдвиг привязки MP3. Файл НЕ перечитывается (_mp3_gen не растёт)."""
+        """C1: сдвиг привязки MP3. Файл НЕ перечитывается (_mp3_gen не растёт).
+
+        C2: сдвиг запекается в выровненный буфер (tab_offset в ресемплере),
+        поэтому при активной карте запускается фоновая пересборка выравнивания.
+        """
         with self._mp3_lock:
             self._offsets.mp3_offset_ms = int(offset_ms)
+            self._mp3_sync_gen += 1
             binding = self._mp3_binding
             if binding is not None:
                 binding.mp3_offset_ms = int(self._offsets.mp3_offset_ms)
@@ -414,6 +545,7 @@ class Transport:
                 if store is not None and src_sha and tl_sha:
                     store.set_binding(src_sha, tl_sha, binding)
         self._publish_mp3_state()
+        self._rebuild_mp3_sync_async()
 
     def restore_mp3_binding(self) -> bool:
         """C1: восстанавливает привязку MP3 по (source_sha256, timeline_sha256)."""
@@ -439,24 +571,35 @@ class Transport:
         )
 
     def _on_mp3_ready(self, result: Mp3LoadResult) -> None:
-        """C1: публикация готового буфера (вызывается из потока загрузчика)."""
+        """C1/C2: публикация готового буфера (вызывается из потока загрузчика).
+
+        C2: декодированный буфер сохраняется как исходный (_mp3_raw_buf); если к
+        нему уже привязана карта с двумя и более точками (автовосстановление
+        привязки), в фоне запускается выравнивание по SyncMap.
+        """
         with self._mp3_lock:
             if self._mp3_pending_gen != self._mp3_gen:
                 return
             self._mp3_result = result
             self._mp3_buf = result.buffer
+            self._mp3_raw_buf = result.buffer
+            self._mp3_aligned = False
             duration = float(getattr(result, "duration_seconds", 0.0) or 0.0)
         self._publish_mp3_state()
         try:
             self._signals.mp3_ready.emit(duration)
         except Exception:
             pass
+        if len(self._sync_map) >= 2:
+            self._rebuild_mp3_sync_async()
 
     def _on_mp3_error(self, result: Mp3LoadResult) -> None:
         with self._mp3_lock:
             if self._mp3_pending_gen != self._mp3_gen:
                 return
             self._mp3_buf = None
+            self._mp3_raw_buf = None
+            self._mp3_aligned = False
             self._mp3_result = result
         self._publish_mp3_state()
         self._emit_mp3_error(
@@ -515,9 +658,14 @@ class Transport:
             except Exception:
                 mp3_len = 0
         if mp3_len > 0:
-            tab_with_offset = max(0, audible + int(self._offsets.mp3_offset_samples(sr)))
-            mp3_sample = int(self._sync_map.tab_to_mp3(tab_with_offset))
-            mp3_sample = max(0, min(mp3_sample, mp3_len - 1))
+            if self._mp3_aligned:
+                # C2: выровненный по карте буфер индексируется позицией табулатуры
+                # (mp3_offset_samples уже запечён в буфер при выравнивании)
+                mp3_sample = max(0, min(int(audible), mp3_len - 1))
+            else:
+                tab_with_offset = max(0, audible + int(self._offsets.mp3_offset_samples(sr)))
+                mp3_sample = int(self._sync_map.tab_to_mp3(tab_with_offset))
+                mp3_sample = max(0, min(mp3_sample, mp3_len - 1))
         else:
             mp3_sample = 0
 
@@ -655,11 +803,14 @@ class Transport:
         """
         self._synth_gen += 1
         self._mp3_gen += 1
+        self._mp3_sync_gen += 1
         old_buffers = self._track_buffers_1x
         self._track_buffers_1x = []
         del old_buffers
         self._stretch_cache.clear()
         self._mp3_buf = None
+        self._mp3_raw_buf = None
+        self._mp3_aligned = False
         self._mp3_result = None
         self._mp3_pending_gen = self._mp3_gen
         try:

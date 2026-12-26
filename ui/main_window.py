@@ -30,6 +30,7 @@ from core.count_in import clamp_count_in_bars, pulse_glyph
 from core.gp_importer import LazySongHandle, open_gp_file
 from core.models import Exercise, LoopRegion
 from core.perf_meter import PerfMeter
+from core.sync_map import SyncMap
 from core.synth_engine import SynthEngine
 from core.tab_edits import TabEdit, TabEditStore, compute_file_sha256
 from core.transport import Transport
@@ -367,6 +368,8 @@ class MainWindow(QMainWindow):
         self.sync_offset_ms: int = int(self.storage.load_sync_offset_ms())
         # C1: сдвиг привязки MP3/WAV (живёт в Mp3Binding → storage/tab_mp3.json)
         self.mp3_offset_ms: int = 0
+        # C2: режим редактирования опорных точек синхронизации (сессионный флаг)
+        self.sync_edit_mode: bool = False
 
         ensure_icon_files()
 
@@ -724,6 +727,7 @@ class MainWindow(QMainWindow):
         self.minimap.seekSegment.connect(self._jump_to_segment)
         self.minimap.seekSection.connect(self._jump_to_segment)
         self.minimap.loopRangeSelected.connect(self._on_minimap_loop_range)
+        self.minimap.sync_map_changed.connect(self._on_minimap_sync_map_changed)
         main_lay.addWidget(self.minimap)
 
         # ===== Дорожки табов (A и B) =====
@@ -1055,7 +1059,29 @@ class MainWindow(QMainWindow):
         focus_txt = ""
         if self.focus_mode:
             focus_txt = f" · {self._safe_tr('focus_hint', 'Фокус: F11/Esc — вернуть карточки', 'Focus: F11/Esc to restore panels')}"
-        self.status_info_lbl.setText(f"{mix_txt} · {met_txt}{ci_txt}{lp_txt}{sync_txt}{focus_txt}")
+        # C2: подсказка режима редактирования опорных точек синхронизации
+        sync_edit_txt = ""
+        if getattr(self, "sync_edit_mode", False):
+            hint = self._safe_tr(
+                "sync_mode_hint",
+                "Синхронизация: ЛКМ — точка, тянуть — сдвиг, ПКМ — удалить, 2×ЛКМ — сброс",
+                "Sync: click — add point, drag — move, RMB — delete, double-click — reset",
+            )
+            try:
+                n = len(self.minimap.sync_overlay.sync_map.points)
+            except Exception:
+                n = 0
+            cnt_tpl = self._safe_tr(
+                "sync_points_count", "Точек синхронизации: {0}", "Sync points: {0}"
+            )
+            try:
+                cnt = cnt_tpl.format(n)
+            except Exception:
+                cnt = str(n)
+            sync_edit_txt = f" · {hint} · {cnt}"
+        self.status_info_lbl.setText(
+            f"{mix_txt} · {met_txt}{ci_txt}{lp_txt}{sync_txt}{focus_txt}{sync_edit_txt}"
+        )
 
     # --- Главное меню ⋯ ---
 
@@ -1359,6 +1385,29 @@ class MainWindow(QMainWindow):
         wa_mp3.setDefaultWidget(m_box)
         mp3_menu.addAction(wa_mp3)
 
+        # C2: редактор опорных точек синхронизации
+        mp3_menu.addSeparator()
+        a_sync_edit = mp3_menu.addAction(
+            icon("sliders", "#10b981" if self.sync_edit_mode else "#f5eee6", 16),
+            self._safe_tr(
+                "sync_menu_toggle",
+                "Редактировать точки синхронизации",
+                "Edit sync points",
+            ),
+        )
+        a_sync_edit.setCheckable(True)
+        a_sync_edit.setChecked(bool(self.sync_edit_mode))
+        a_sync_edit.triggered.connect(self._on_toggle_sync_edit_mode)
+        a_sync_reset = mp3_menu.addAction(
+            icon("rotate-ccw", "#f5eee6", 16),
+            self._safe_tr(
+                "sync_menu_reset",
+                "Сбросить точки синхронизации",
+                "Reset sync points",
+            ),
+        )
+        a_sync_reset.triggered.connect(lambda _=False: self._on_reset_sync_points())
+
         menu.exec(self.btn_audio_menu.mapToGlobal(self.btn_audio_menu.rect().bottomLeft()))
 
     # --- B5.4: отсчёт (Count-in) и умный разгон петли ---
@@ -1475,6 +1524,8 @@ class MainWindow(QMainWindow):
         elif getattr(t, "mp3_store_warning", ""):
             self.warn_lbl.setText(str(t.mp3_store_warning))
             self.warn_banner.setVisible(True)
+        # C2: редактор опорных точек — стартовая карта и длительности
+        self._sync_sync_overlay_from_transport()
 
     def _on_mp3_load_requested(self, path: str) -> None:
         if self.transport is None or not path:
@@ -1510,6 +1561,10 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
         self.mixer_panel.mp3_panel.set_no_mp3()
+        # C2: без MP3 редактор точек синхронизации неактуален
+        self._set_sync_edit_mode(False)
+        self.minimap.set_sync_map(SyncMap())
+        self.minimap.set_durations(self._tab_total_samples(), 0)
 
     def _on_mp3_balance_changed(self, synth_gain: float, mp3_gain: float) -> None:
         if self.transport is None:
@@ -1530,6 +1585,7 @@ class MainWindow(QMainWindow):
                 self.mp3_offset_ms = int(self.transport.mp3_offset_ms)
             except Exception:
                 pass
+            self._sync_sync_overlay_from_transport()
 
     def _on_mp3_error_ui(self, payload: str) -> None:
         self.mixer_panel.mp3_panel.set_error(payload)
@@ -1548,6 +1604,71 @@ class MainWindow(QMainWindow):
 
     def _change_mp3_offset(self, delta: int) -> None:
         self._set_mp3_offset(self.mp3_offset_ms + int(delta))
+
+    # --- C2: редактор опорных точек синхронизации ---
+
+    def _tab_total_samples(self) -> int:
+        """Длина песни в сэмплах (для редактора точек синхронизации)."""
+        if self.song_handle is None:
+            return 0
+        try:
+            return max(0, int(self.song_handle.get_song().total_samples()))
+        except Exception:
+            return 0
+
+    def _sync_sync_overlay_from_transport(self) -> None:
+        """Передаёт карту синхронизации и длительности в мини-карту."""
+        t = self.transport
+        mp3_len = 0
+        if t is not None:
+            try:
+                self.minimap.set_sync_map(t.sync_map)
+                mp3_len = int(t.mp3_duration_samples)
+            except Exception:
+                mp3_len = 0
+        self.minimap.set_durations(self._tab_total_samples(), mp3_len)
+
+    def _on_minimap_sync_map_changed(self, sync_map) -> None:
+        """Пользователь подвинул точки на мини-карте — обновляем транспорт."""
+        if self.transport is not None:
+            try:
+                self.transport.set_sync_map(sync_map)
+            except Exception:
+                pass
+        self._update_mix_summary()
+
+    def _on_toggle_sync_edit_mode(self, checked: bool) -> None:
+        self._set_sync_edit_mode(bool(checked))
+
+    def _set_sync_edit_mode(self, enabled: bool) -> None:
+        """Включает/выключает режим редактирования точек синхронизации."""
+        enabled = bool(enabled)
+        if enabled:
+            t = self.transport
+            if t is None or not getattr(t, "mp3_available", False):
+                self.sync_edit_mode = False
+                self.minimap.set_sync_editing_enabled(False)
+                self.warn_lbl.setText(
+                    self._safe_tr("sync_need_mp3", "Сначала привяжите MP3", "Attach an MP3 first")
+                )
+                self.warn_banner.setVisible(True)
+                self._update_mix_summary()
+                return
+        self.sync_edit_mode = enabled
+        self.minimap.set_sync_editing_enabled(enabled)
+        if enabled:
+            self._sync_sync_overlay_from_transport()
+        self._update_mix_summary()
+
+    def _on_reset_sync_points(self) -> None:
+        """Сброс всех опорных точек (карта снова identity)."""
+        if self.transport is not None:
+            try:
+                self.transport.set_sync_map(SyncMap())
+            except Exception:
+                pass
+        self.minimap.set_sync_map(SyncMap())
+        self._update_mix_summary()
 
     # --- Упражнения ---
 
@@ -2190,6 +2311,7 @@ class MainWindow(QMainWindow):
         self._render_at_segment(min(self.current_seg_idx, max(0, len(self.segments) - 1)))
         self._refresh_track_b_view()
         self._sync_minimap_loop_visuals()
+        self._sync_sync_overlay_from_transport()
 
     def _apply_tab_edits(self, song) -> None:
         if not self.current_tab_path:

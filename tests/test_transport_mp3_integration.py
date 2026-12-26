@@ -24,7 +24,7 @@ if ROOT not in sys.path:
 from core import audio_out as ao
 from core.models import Measure, Song, Track
 from core.mp3_mixer import Mp3Mixer
-from core.sync_map import compute_timeline_sha256
+from core.sync_map import SyncMap, SyncPoint, compute_timeline_sha256
 from core.transport import Transport
 from storage.tab_mp3_store import Mp3Binding, TabMp3Store
 
@@ -340,6 +340,161 @@ class TransportMp3ClocksTests(TransportMp3Base):
             time.sleep(0.01)
         self.assertTrue(errors, "сигнал mp3_error не пришёл")
         self.assertEqual(errors[0], "mp3_err_not_found")
+
+
+class TransportSyncMapTests(TransportMp3Base):
+    """C2: карта опорных точек -> сохранение, выравнивание буфера, часы."""
+
+    SONG_TOTAL = SR * 4  # 192000 сэмплов (4 секунды)
+
+    def _playing(self, tr, audio, state):
+        audio.is_running = True
+        tr._is_playing = True
+        audio.play_state = state
+
+    def _two_points(self):
+        return SyncMap(points=[SyncPoint(0, 0), SyncPoint(12000, 12000)])
+
+    def test_set_sync_map_persisted_to_store(self):
+        tr = self._make_transport()
+        self._attach_and_wait(tr)
+        tr.set_sync_map(SyncMap(points=[SyncPoint(0, 0), SyncPoint(48000, 24000)]))
+        tl = compute_timeline_sha256(self.song)
+        binding = TabMp3Store(self.tmp).get_binding(SOURCE_SHA, tl)
+        self.assertIsNotNone(binding)
+        self.assertEqual(
+            binding.sync_map,
+            {"points": [{"tab": 0, "mp3": 0}, {"tab": 48000, "mp3": 24000}]},
+            "карта сохранена в tab_mp3.json",
+        )
+        self.assertEqual(len(tr.sync_map.points), 2)
+
+    def test_mp3_gen_unchanged_by_set_sync_map(self):
+        tr = self._make_transport()
+        self._attach_and_wait(tr)
+        gen = tr._mp3_gen
+        sync_gen = tr._mp3_sync_gen
+        tr.set_sync_map(self._two_points())
+        self.assertEqual(tr._mp3_gen, gen, "правка карты не перечитывает MP3")
+        self.assertEqual(tr._mp3_sync_gen, sync_gen + 1, "_mp3_sync_gen растёт")
+
+    def test_alignment_produces_aligned_buffer_and_identity_affine(self):
+        audio = _FakeAudio()
+        tr = self._make_transport(audio)
+        self._attach_and_wait(tr)
+        self.assertFalse(tr.mp3_aligned_by_sync_map, "без карты играет исходный буфер")
+        tr.set_sync_map(self._two_points())
+        self.assertTrue(
+            _wait_for(lambda: tr.mp3_aligned_by_sync_map),
+            "фоновое выравнивание не завершилось за 10 сек",
+        )
+        state = audio.mp3_state
+        self.assertIsNotNone(state)
+        buf, slope, intercept = state
+        self.assertEqual(slope, 1.0, "после выравнивания снимок identity: slope")
+        self.assertEqual(intercept, 0, "после выравнивания снимок identity: intercept")
+        self.assertEqual(int(buf.shape[0]), self.SONG_TOTAL, "длина буфера = длина песни")
+        self.assertEqual(buf.dtype, np.float32)
+        self.assertEqual(int(buf.shape[1]), 2)
+
+    def test_clear_sync_map_restores_raw_buffer(self):
+        audio = _FakeAudio()
+        tr = self._make_transport(audio)
+        self._attach_and_wait(tr)
+        tr.set_sync_map(self._two_points())
+        self.assertTrue(_wait_for(lambda: tr.mp3_aligned_by_sync_map))
+
+        tr.set_sync_map(SyncMap())
+        self.assertFalse(tr.mp3_aligned_by_sync_map)
+        self.assertIs(tr._mp3_buf, tr._mp3_raw_buf, "снова играет исходный буфер")
+        buf, slope, intercept = audio.mp3_state
+        self.assertEqual(int(buf.shape[0]), 12000)
+        self.assertEqual(slope, 1.0)
+        self.assertEqual(intercept, 0)
+
+    def test_sync_map_restored_on_load(self):
+        tl = compute_timeline_sha256(self.song)
+        TabMp3Store(self.tmp).set_binding(
+            SOURCE_SHA,
+            tl,
+            Mp3Binding(
+                mp3_path=str(self.wav),
+                mp3_offset_ms=0,
+                sync_map={"points": [{"tab": 0, "mp3": 0}, {"tab": 12000, "mp3": 12000}]},
+                created_at="2026-01-01T00:00:00Z",
+            ),
+        )
+        audio = _FakeAudio()
+        tr = self._make_transport(audio)
+        self.assertTrue(tr.restore_mp3_binding())
+        self.assertTrue(_wait_for(lambda: tr.mp3_available))
+        self.assertEqual(len(tr.sync_map.points), 2, "карта восстановлена из привязки")
+        self.assertTrue(
+            _wait_for(lambda: tr.mp3_aligned_by_sync_map),
+            "выравнивание запускается автоматически после загрузки",
+        )
+        self.assertEqual(audio.mp3_state[1], 1.0)
+        self.assertEqual(audio.mp3_state[2], 0)
+
+    def test_get_clocks_uses_sync_map_before_alignment(self):
+        audio = _FakeAudio()
+        tr = self._make_transport(audio)
+        # белый ящик: карта + «сырой» буфер, фоновое выравнивание не запускалось
+        raw = np.zeros((12000, 2), dtype=np.float32)
+        tr._mp3_buf = raw
+        tr._mp3_raw_buf = raw
+        tr._mp3_aligned = False
+        tr._sync_map = SyncMap(points=[SyncPoint(0, 0), SyncPoint(self.SONG_TOTAL, 96000)])
+        tr._play_start_sample = 12000
+        self._playing(tr, audio, (False, 12000, 0))
+
+        clocks = tr.get_clocks()
+        self.assertEqual(clocks.audible_sample, 12000)
+        self.assertEqual(clocks.mp3_sample, 6000, "mp3_sample считается по SyncMap (1:2)")
+        self.assertEqual(tr._mp3_affine(SR), (0.5, 0), "аффинный снимок по карте")
+
+    def test_set_mp3_offset_rebuilds_alignment(self):
+        audio = _FakeAudio()
+        tr = self._make_transport(audio)
+        self._attach_and_wait(tr)
+        tr.set_sync_map(self._two_points())
+        self.assertTrue(_wait_for(lambda: tr.mp3_aligned_by_sync_map))
+        first_buf = audio.mp3_state[0]
+        gen = tr._mp3_gen
+
+        tr.set_mp3_offset(-150)
+        self.assertEqual(tr._mp3_gen, gen, "сдвиг MP3 не перечитывает файл")
+        self.assertTrue(
+            _wait_for(
+                lambda: tr.mp3_aligned_by_sync_map and audio.mp3_state[0] is not first_buf
+            ),
+            "выравнивание пересобралось с новым сдвигом",
+        )
+        self.assertEqual(audio.mp3_state[1], 1.0)
+        self.assertEqual(audio.mp3_state[2], 0, "сдвиг запечён в буфер (tab_offset)")
+
+    def test_detach_clears_alignment(self):
+        tr = self._make_transport()
+        self._attach_and_wait(tr)
+        tr.set_sync_map(self._two_points())
+        self.assertTrue(_wait_for(lambda: tr.mp3_aligned_by_sync_map))
+        tr.detach_mp3()
+        self.assertFalse(tr.mp3_aligned_by_sync_map)
+        self.assertIsNone(tr._mp3_raw_buf)
+        self.assertIsNone(tr._mp3_buf)
+        self.assertEqual(len(tr.sync_map.points), 0)
+
+    def test_mp3_duration_samples_property(self):
+        audio = _FakeAudio()
+        tr = self._make_transport(audio)
+        self.assertEqual(tr.mp3_duration_samples, 0)
+        self._attach_and_wait(tr)
+        self.assertEqual(tr.mp3_duration_samples, 12000, "0.25 сек @ 48 кГц")
+        tr.set_sync_map(self._two_points())
+        self.assertTrue(_wait_for(lambda: tr.mp3_aligned_by_sync_map))
+        self.assertEqual(
+            tr.mp3_duration_samples, 12000, "длительность MP3 не зависит от выравнивания"
+        )
 
 
 class _Status:

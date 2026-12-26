@@ -2,6 +2,8 @@ from PySide6.QtCore import Qt, QRectF, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
+from ui.widgets.sync_points_overlay import SyncPointsOverlay
+
 # --- Геометрия (B5.3): сверху полоса секций, ниже — тело карты с петлёй A-B ---
 CARD_PAD = 6.0
 STRIP_TOP = 3.0
@@ -57,6 +59,7 @@ class MinimapWidget(QWidget):
     seekSegment = Signal(int)        # клик в теле: перейти к сегменту
     seekSection = Signal(int)        # клик по плашке секции: seg_index начала секции
     loopRangeSelected = Signal(int, int)  # перетаскивание в теле: индексы сегментов A..B
+    sync_map_changed = Signal(object)     # C2: карта опорных точек изменена в overlay
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -77,6 +80,14 @@ class MinimapWidget(QWidget):
         self._drag_anchor = None
         self._drag_current = None
         self._dragging = False
+
+        # C2: редактор опорных точек синхронизации поверх карты (скрыт по умолчанию)
+        self._sync_editing = False
+        self._loop_dragging_enabled = True
+        self._sync_overlay = SyncPointsOverlay(self)
+        self._sync_overlay.setGeometry(self.rect())
+        self._sync_overlay.setVisible(False)
+        self._sync_overlay.sync_map_changed.connect(self._on_sync_map_changed)
 
         # Кэш отрисовки и геометрии (в paintEvent ничего не создаём)
         self._inner_x = CARD_PAD
@@ -206,6 +217,51 @@ class MinimapWidget(QWidget):
 
     def clear_errors(self):
         self._error_counts.clear()
+        self.update()
+
+    # --- C2: редактор опорных точек синхронизации ---
+
+    @property
+    def sync_overlay(self) -> SyncPointsOverlay:
+        """Оверлей редактора точек синхронизации (для проводки и тестов)."""
+        return self._sync_overlay
+
+    def is_sync_editing(self) -> bool:
+        return self._sync_editing
+
+    def set_sync_editing_enabled(self, enabled: bool) -> None:
+        """Включает/выключает редактор точек.
+
+        В режиме редактирования overlay лежит поверх карты и перехватывает
+        клики/drag (приоритет: точки синхронизации > полоса секций > тело),
+        а перетаскивание петли A-B отключается.
+        """
+        enabled = bool(enabled)
+        self._sync_editing = enabled
+        self._loop_dragging_enabled = not enabled
+        self._sync_overlay.setVisible(enabled)
+        if enabled:
+            self._sync_overlay.raise_()
+            self._drag_anchor = None
+            self._drag_current = None
+            self._dragging = False
+            self._rebuild_overlay_rects()
+        self.update()
+
+    def set_sync_map(self, sync_map) -> None:
+        """Передаёт карту опорных точек в overlay (без эмита sync_map_changed)."""
+        self._sync_overlay.set_sync_map(sync_map)
+        self.update()
+
+    def set_durations(self, tab_samples: int, mp3_samples: int) -> None:
+        """Длительности в сэмплах: табулатура и декодированный MP3."""
+        self._sync_overlay.set_song_duration(tab_samples, mp3_samples)
+
+    def _on_sync_map_changed(self, sync_map) -> None:
+        try:
+            self.sync_map_changed.emit(sync_map)
+        except Exception:
+            pass
         self.update()
 
     # --- Геометрия (пересчитывается только при resize/смене данных/состояния) ---
@@ -347,6 +403,9 @@ class MinimapWidget(QWidget):
     # --- События мыши: явный приоритет полосы секций над телом ---
 
     def mousePressEvent(self, event):
+        if self._sync_editing:
+            # C2: в режиме редактирования синхронизации клики обрабатывает overlay
+            return
         if event.button() != Qt.LeftButton or not self._segments:
             return
         pos = event.position()
@@ -361,17 +420,20 @@ class MinimapWidget(QWidget):
 
         # Приоритет 2: тело карты — переход + возможное выделение петли A-B перетаскиванием
         idx = self.body_index_at(pos)
+        self.seekSegment.emit(idx)
+        if not self._loop_dragging_enabled:
+            # C2: в режиме синхронизации drag петли отключён — только переход
+            return
         self._drag_anchor = idx
         self._drag_current = idx
         self._dragging = False
         self._rebuild_overlay_rects()
-        self.seekSegment.emit(idx)
         self.update()
 
     def mouseMoveEvent(self, event):
         pos = event.position()
 
-        if self._drag_anchor is not None:
+        if self._loop_dragging_enabled and self._drag_anchor is not None:
             if event.buttons() & Qt.LeftButton:
                 idx = self.body_index_at(pos)
                 if idx != self._drag_current:
@@ -408,6 +470,7 @@ class MinimapWidget(QWidget):
     def resizeEvent(self, event):
         super().resizeEvent(event)
         self._rebuild_geometry()
+        self._sync_overlay.setGeometry(self.rect())
 
     # --- Отрисовка: только чтение кэша (ни QPen/QBrush/QFont/QColor, ни QRectF) ---
 

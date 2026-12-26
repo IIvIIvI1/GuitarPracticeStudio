@@ -72,6 +72,13 @@ STRINGS: dict[str, dict[str, str]] = {
         "mp3_err_too_long": "Файл длиннее 15 минут — выберите фрагмент короче",
         "mp3_err_too_big": "Файл слишком большой для памяти",
         "mp3_err_format": "Формат не поддерживается или файл повреждён",
+        # C2: редактор опорных точек синхронизации
+        "sync_menu_title": "Точки синхронизации",
+        "sync_menu_toggle": "Редактировать точки синхронизации",
+        "sync_menu_reset": "Сбросить точки синхронизации",
+        "sync_mode_hint": "Синхронизация: ЛКМ — точка, тянуть — сдвиг, ПКМ — удалить, 2×ЛКМ — сброс",
+        "sync_need_mp3": "Сначала привяжите MP3",
+        "sync_points_count": "Точек синхронизации: {0}",
     },
     "en": {
         "lang_btn": "🇬🇧 EN",
@@ -141,6 +148,13 @@ STRINGS: dict[str, dict[str, str]] = {
         "mp3_err_too_long": "File is longer than 15 minutes — pick a shorter one",
         "mp3_err_too_big": "File is too large for memory",
         "mp3_err_format": "Unsupported format or corrupted file",
+        # C2: sync points editor
+        "sync_menu_title": "Sync points",
+        "sync_menu_toggle": "Edit sync points",
+        "sync_menu_reset": "Reset sync points",
+        "sync_mode_hint": "Sync: click — add point, drag — move, RMB — delete, double-click — reset",
+        "sync_need_mp3": "Attach an MP3 first",
+        "sync_points_count": "Sync points: {0}",
     },
 }
 
