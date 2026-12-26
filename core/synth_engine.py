@@ -278,35 +278,36 @@ class SynthEngine:
         except OSError:
             return False
 
-    def _auto_balance(self, buffers: dict[int, np.ndarray], song: Song) -> None:
-        """Выравнивает RMS мелодических треков к общему уровню с учётом пиков."""
+    def _auto_balance_track(self, tr, buf: np.ndarray) -> None:
+        """Выравнивает RMS одного мелодического трека (поэлементный расчёт, C0)."""
         target_rms = 0.09
         peak_limit = 0.90
+        if buf is None or buf.size == 0:
+            return
+        if tr.instrument_role == "drums":
+            return
+        mono = buf.mean(axis=1) if buf.ndim == 2 else buf
+        active = np.abs(mono) > 1e-4
+        if int(active.sum()) < 100:
+            return
+        rms = float(np.sqrt((mono[active] ** 2).mean()))
+        if rms < 1e-5:
+            return
+        gain = target_rms / rms
+        peak = float(np.abs(buf).max())
+        if peak > 1e-5:
+            # не даём пику уйти выше peak_limit
+            gain = min(gain, peak_limit / peak)
+        gain = max(0.25, min(6.0, gain))
+        np.multiply(buf, float(gain), out=buf)
 
+    def _auto_balance(self, buffers: dict[int, np.ndarray], song: Song) -> None:
+        """Выравнивает RMS мелодических треков к общему уровню с учётом пиков."""
         for tr in song.tracks:
             buf = buffers.get(tr.index)
             if buf is None or buf.size == 0:
                 continue
-
-            if tr.instrument_role == "drums":
-                continue
-
-            mono = buf.mean(axis=1) if buf.ndim == 2 else buf
-            active = np.abs(mono) > 1e-4
-            if int(active.sum()) < 100:
-                continue
-            rms = float(np.sqrt((mono[active] ** 2).mean()))
-            if rms < 1e-5:
-                continue
-
-            gain = target_rms / rms
-            peak = float(np.abs(buf).max())
-            if peak > 1e-5:
-                # не даём пику уйти выше peak_limit
-                gain = min(gain, peak_limit / peak)
-            gain = max(0.25, min(6.0, gain))
-
-            np.multiply(buf, float(gain), out=buf)
+            self._auto_balance_track(tr, buf)
             
     def render_split_layers(
         self,
@@ -367,24 +368,38 @@ class SynthEngine:
             apply_loop_crossfade(buf, song.sample_rate)
         return buf
     
-    def render_all_tracks_1x(self, song: Song, master_gain: float = 0.85) -> dict[int, np.ndarray]:
-        """Рендерит каждую дорожку в отдельный буфер, загружая SF2 один раз."""
+    def render_all_tracks_streaming(
+        self,
+        song: Song,
+        master_gain: float = 0.85,
+        on_track=None,
+    ) -> None:
+        """Потоковый рендер: по одному треку за раз, без «N треков в памяти» (C0).
+
+        Готовый буфер сразу отдаётся в on_track(track_index, buf): вызывающий код
+        (Transport) подмешивает трек с учётом громкости/мьюта и освобождает его
+        (del buf). Пик памяти: 1 трек + служебные данные.
+        Автобаланс применяется к треку сразу же (он поэлементный), поэтому
+        результат совпадает с render_all_tracks_1x бит-в-бит.
+        """
         total = song.total_samples()
         if total <= 0:
-            return {}
-        result: dict[int, np.ndarray] = {}
+            return
 
         if self._has_valid_sf2():
             import tinysoundfont
+
             synth = tinysoundfont.Synth(samplerate=song.sample_rate)
             sfid = synth.sfload(self.user_bank_path)
             try:
                 for tr in song.tracks:
-                    buf = self._render_tsf_single_with_synth(
-                        song, synth, sfid, total, tr.index
-                    )
+                    buf = self._render_tsf_single_with_synth(song, synth, sfid, total, tr.index)
                     buf *= float(master_gain)
-                    result[tr.index] = buf
+                    if self.auto_balance:
+                        self._auto_balance_track(tr, buf)
+                    if callable(on_track):
+                        on_track(tr.index, buf)
+                    del buf
             finally:
                 try:
                     synth.delsynth()
@@ -397,10 +412,20 @@ class SynthEngine:
                     include_tracks={tr.index}, ignore_track_gain=True,
                 )
                 buf *= float(master_gain)
-                result[tr.index] = buf
+                if self.auto_balance:
+                    self._auto_balance_track(tr, buf)
+                if callable(on_track):
+                    on_track(tr.index, buf)
+                del buf
 
-        if self.auto_balance:
-            self._auto_balance(result, song)
+    def render_all_tracks_1x(self, song: Song, master_gain: float = 0.85) -> dict[int, np.ndarray]:
+        """Обратно совместимая обёртка: собирает dict[track_index, buf] из streaming-рендера."""
+        result: dict[int, np.ndarray] = {}
+
+        def _collect(track_index: int, buf: np.ndarray) -> None:
+            result[track_index] = buf
+
+        self.render_all_tracks_streaming(song, master_gain=master_gain, on_track=_collect)
         return result
 
     def _render_tsf_single_with_synth(self, song: Song, synth, sfid, target_len: int, track_index: int) -> np.ndarray:

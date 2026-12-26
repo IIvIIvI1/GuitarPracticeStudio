@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 
-MAX_STRETCH_SECONDS = 20.0
+MAX_STRETCH_SECONDS = 30.0
 MIN_SAMPLES_FOR_WSOLA = 4096
 
 

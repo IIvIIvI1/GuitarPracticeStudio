@@ -90,3 +90,8 @@ ARCHITECTURE.md
 ROADMAP.md
 *session*.md
 *session*.txt
+
+# Привязки MP3 к табулатурам (C0, локальные пути пользователя)
+storage/tab_mp3.json
+storage/tab_mp3.json.bak
+storage/*.json.tmp

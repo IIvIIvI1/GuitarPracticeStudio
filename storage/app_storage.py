@@ -262,6 +262,10 @@ class AppStorage:
         stamp = datetime.now(timezone.utc).astimezone().strftime("%Y%m%d_%H%M%S_%f")
         os.makedirs(self.sessions_dir, exist_ok=True)
         out_path = os.path.join(self.sessions_dir, f"session_{stamp}.json")
+        suffix = 1
+        while os.path.exists(out_path):
+            out_path = os.path.join(self.sessions_dir, f"session_{stamp}_{suffix}.json")
+            suffix += 1
         payload = {
             "started_at": session.started_at.isoformat(),
             "saved_at": datetime.now(timezone.utc).astimezone().isoformat(),

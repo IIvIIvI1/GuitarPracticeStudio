@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import gc
 import threading
 from datetime import datetime, timezone
+from enum import Enum
 import numpy as np
 
 from core.audio_out import AudioOut
@@ -25,6 +27,15 @@ from core.time_stretch import (
     resample_fast,
     stretch_wsola,
 )
+
+
+class BuildState(Enum):
+    """C0: состояние фоновой сборки буферов (независимо для synth и mp3)."""
+
+    IDLE = "idle"
+    BUILDING = "building"
+    READY = "ready"
+    CANCELLED = "cancelled"
 
 
 class Transport:
@@ -62,7 +73,10 @@ class Transport:
         self._track_muted: list[bool] = []
         self._solo_idx: int | None = None
         self._tracks_ready: bool = False
-        self._build_gen: int = 0
+        self._synth_gen: int = 0
+        self._mp3_gen: int = 0
+        self._mp3_buf: np.ndarray | None = None
+        self._build_state: BuildState = BuildState.IDLE
 
         self._is_playing: bool = False
         self._play_start_sample: int = 0
@@ -90,6 +104,22 @@ class Transport:
         )
 
     # --- Свойства ---
+
+    # --- C0: generation ID и состояние сборки ---
+
+    @property
+    def _build_gen(self) -> int:
+        """Совместимость: историческое имя генерации сборки = _synth_gen."""
+        return self._synth_gen
+
+    @_build_gen.setter
+    def _build_gen(self, value: int) -> None:
+        self._synth_gen = int(value)
+
+    @property
+    def build_state(self) -> BuildState:
+        """Текущее состояние фоновой сборки буферов (C0)."""
+        return self._build_state
 
     @property
     def is_playing(self) -> bool:
@@ -182,21 +212,25 @@ class Transport:
     # --- Подготовка дорожек ---
 
     def prepare_tracks_async(self, on_ready=None) -> None:
+        self.release_buffers()
         self._build_gen += 1
         gen = self._build_gen
         self._tracks_ready = False
+        self._build_state = BuildState.BUILDING
 
         def _worker():
             try:
                 song = self.song_handle.get_song()
                 buffers = self.synth.render_all_tracks_1x(song, master_gain=0.85)
                 if self._build_gen != gen:
+                    self._build_state = BuildState.CANCELLED
                     return
                 self._track_buffers_1x = [buffers[i] for i in sorted(buffers.keys())]
                 self._track_volumes = [float(tr.volume) for tr in song.tracks]
                 self._track_muted = [bool(tr.is_muted) for tr in song.tracks]
                 self._solo_idx = None
                 self._tracks_ready = True
+                self._build_state = BuildState.READY
                 self._stretch_cache.clear()
                 self._rebuild_playback_buffer_async(keep_pos=True, with_preroll=True)
                 if callable(on_ready):
@@ -213,6 +247,45 @@ class Transport:
         self.prepare_tracks_async()
 
     # --- Пре-ролл ---
+
+    def release_buffers(self) -> None:
+        """C0: явное освобождение старых буферов (смена песни / сброс кэша).
+
+        Увеличивает обе генерации (отменяет фоновые задачи synth и mp3),
+        удаляет ссылки на буферы, чистит кэш WSOLA, сбрасывает подготовленные
+        буферы AudioOut (через set_prepared_audio с пустыми массивами) и просит
+        сборщик мусора освободить память (del + gc.collect()).
+        """
+        self._synth_gen += 1
+        self._mp3_gen += 1
+        old_buffers = self._track_buffers_1x
+        self._track_buffers_1x = []
+        del old_buffers
+        self._stretch_cache.clear()
+        self._mp3_buf = None
+        self._tracks_ready = False
+        self._is_rebuilding_buffer = False
+        self._rebuild_pending = False
+        self._pending_rebuild_args = None
+        self._build_state = BuildState.CANCELLED
+        audio = self.audio
+        if audio is not None:
+            try:
+                audio.set_prepared_audio(
+                    preroll_buf=np.zeros((0, 2), dtype=np.float32),
+                    track_bufs=[],
+                    track_gains=[],
+                    is_loop=False,
+                    orig_start_sample=0,
+                    orig_span_samples=1,
+                    speed_factor=1.0,
+                    target_orig_sample=None,
+                    metro_buf=None,
+                    preroll_each_loop=False,
+                )
+            except Exception:
+                pass
+        gc.collect()
 
     @property
     def is_in_preroll(self) -> bool:
@@ -486,6 +559,7 @@ class Transport:
         self._build_gen += 1
         gen = self._build_gen
         self._is_rebuilding_buffer = True
+        self._build_state = BuildState.BUILDING
         self._last_stretch_engine = "none"
         self._last_stretch_error = ""
         saved_sample = self.audible_sample_pos if keep_pos else None
@@ -495,6 +569,7 @@ class Transport:
                 song = self.song_handle.get_song()
                 total = song.total_samples()
                 if total <= 0 or self._build_gen != gen:
+                    self._build_state = BuildState.CANCELLED
                     return
                 if self.loop is None:
                     self.loop = LoopRegion(0, total, self.current_speed_factor, 0.05, 0)
@@ -512,6 +587,7 @@ class Transport:
                     song, start_s, end_s, spd, allow_wsola_compute=True
                 )
                 if self._build_gen != gen:
+                    self._build_state = BuildState.CANCELLED
                     return
 
                 self._preroll_total_samples = int(preroll_buf.shape[0])
@@ -530,6 +606,7 @@ class Transport:
                     metro_buf=metro_buf,
                     preroll_each_loop=self._preroll_each_loop,
                 )
+                self._build_state = BuildState.READY
                 if callable(on_done):
                     on_done()
             finally:
