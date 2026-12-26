@@ -7,10 +7,12 @@ from ui.widgets.sync_points_overlay import SyncPointsOverlay
 # --- Геометрия (B5.3): сверху полоса секций, ниже — тело карты с петлёй A-B ---
 CARD_PAD = 6.0
 STRIP_TOP = 3.0
-STRIP_BOTTOM = 17.0
-BODY_TOP = 19.0
+STRIP_BOTTOM = 17.0   # базовая полоса для высоты 48 px (legacy-константа)
+BODY_TOP = 19.0       # базовое тело для высоты 48 px (legacy-константа)
 MIN_LABEL_W = 24.0
-WIDGET_HEIGHT = 48
+WIDGET_HEIGHT = 96    # C3.1: 48 -> 96 px
+STRIP_H_REF = 24.0    # C3.1: высота полосы секций при 96 px
+ZOOM_LEVELS = (1, 2, 4)  # C3.1: горизонтальный зум в режиме синхронизации
 
 # Палитра секций: ключевые слова названия (ru + en) -> индекс цвета
 _SECTION_KEYWORDS = (
@@ -60,6 +62,8 @@ class MinimapWidget(QWidget):
     seekSection = Signal(int)        # клик по плашке секции: seg_index начала секции
     loopRangeSelected = Signal(int, int)  # перетаскивание в теле: индексы сегментов A..B
     sync_map_changed = Signal(object)     # C2: карта опорных точек изменена в overlay
+    zoom_changed = Signal(int)            # C3.1: уровень зума 1x/2x/4x
+    view_changed = Signal(int)            # C3.1: сдвиг видимого окна (view_start_sample)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -80,6 +84,15 @@ class MinimapWidget(QWidget):
         self._drag_anchor = None
         self._drag_current = None
         self._dragging = False
+
+        # C3.1: горизонтальный зум и видимое окно в режиме синхронизации
+        self._zoom = 1
+        self._view_start_sample = 0
+        self._tab_total = 0
+        self._mp3_total = 0
+        self._strip_bottom = STRIP_BOTTOM
+        self._view_start_ratio = 0.0
+        self._view_span_ratio = 1.0
 
         # C2: редактор опорных точек синхронизации поверх карты (скрыт по умолчанию)
         self._sync_editing = False
@@ -245,7 +258,17 @@ class MinimapWidget(QWidget):
             self._drag_anchor = None
             self._drag_current = None
             self._dragging = False
+            self._sync_overlay_view()
             self._rebuild_overlay_rects()
+        else:
+            # C3.1: вне режима синхронизации зум всегда 1x (как раньше)
+            had_zoom = self._zoom != 1 or self._view_start_sample != 0
+            self._zoom = 1
+            self._view_start_sample = 0
+            self._sync_overlay_view()
+            if had_zoom:
+                self._rebuild_geometry()
+                self.zoom_changed.emit(1)
         self.update()
 
     def set_sync_map(self, sync_map) -> None:
@@ -255,7 +278,115 @@ class MinimapWidget(QWidget):
 
     def set_durations(self, tab_samples: int, mp3_samples: int) -> None:
         """Длительности в сэмплах: табулатура и декодированный MP3."""
-        self._sync_overlay.set_song_duration(tab_samples, mp3_samples)
+        try:
+            self._tab_total = max(0, int(tab_samples or 0))
+        except (TypeError, ValueError):
+            self._tab_total = 0
+        try:
+            self._mp3_total = max(0, int(mp3_samples or 0))
+        except (TypeError, ValueError):
+            self._mp3_total = 0
+        self._clamp_view_start()
+        self._sync_overlay.set_song_duration(self._tab_total, self._mp3_total)
+        self._sync_overlay_view()
+        self._rebuild_geometry()
+        self.update()
+
+    # --- C3.1: горизонтальный зум 1x/2x/4x и прокрутка видимого окна ---
+
+    def zoom_level(self) -> int:
+        return int(self._zoom)
+
+    def set_zoom(self, level) -> None:
+        """Уровень зума 1x/2x/4x; вне режима синхронизации всегда 1x."""
+        try:
+            lvl = int(level)
+        except (TypeError, ValueError):
+            lvl = 1
+        if lvl not in ZOOM_LEVELS:
+            lvl = min(ZOOM_LEVELS, key=lambda z: abs(z - lvl))
+        if not self._sync_editing:
+            lvl = 1
+        if lvl == self._zoom:
+            return
+        self._zoom = lvl
+        if lvl == 1:
+            self._view_start_sample = 0
+        else:
+            self._clamp_view_start()
+        self._apply_view()
+        self.zoom_changed.emit(int(self._zoom))
+
+    def view_span_samples(self) -> int:
+        """Ширина видимого окна в сэмплах (tab_total / zoom)."""
+        if self._tab_total <= 0:
+            return 0
+        return max(1, int(self._tab_total) // max(1, int(self._zoom)))
+
+    def view_start_sample(self) -> int:
+        if self._tab_total <= 0:
+            return 0
+        return int(self._view_start_sample)
+
+    def set_view_start_sample(self, sample) -> None:
+        """Сдвигает видимое окно (используется скроллбаром и колесом мыши)."""
+        try:
+            value = max(0, int(sample))
+        except (TypeError, ValueError):
+            value = 0
+        if self._tab_total > 0:
+            span = self.view_span_samples()
+            value = min(value, max(0, self._tab_total - span))
+        if value == self._view_start_sample:
+            return
+        self._view_start_sample = value
+        self._apply_view()
+
+    def scroll_view(self, delta_samples) -> None:
+        """Прокрутка видимого окна на delta_samples (знак: + вправо по песне)."""
+        if self._zoom <= 1 or self._tab_total <= 0:
+            return
+        try:
+            delta = int(delta_samples)
+        except (TypeError, ValueError):
+            return
+        self.set_view_start_sample(self._view_start_sample + delta)
+
+    def _clamp_view_start(self) -> None:
+        if self._tab_total <= 0:
+            self._view_start_sample = 0
+            return
+        span = self.view_span_samples()
+        self._view_start_sample = max(
+            0, min(int(self._view_start_sample), max(0, self._tab_total - span))
+        )
+
+    def _sync_overlay_view(self) -> None:
+        if self._zoom > 1 and self._tab_total > 0:
+            self._sync_overlay.set_view(self._view_start_sample, self.view_span_samples())
+        else:
+            self._sync_overlay.set_view(0, 0)
+
+    def _apply_view(self) -> None:
+        self._clamp_view_start()
+        self._sync_overlay_view()
+        self._rebuild_geometry()
+        try:
+            self.view_changed.emit(self.view_start_sample())
+        except Exception:
+            pass
+        self.update()
+
+    def wheelEvent(self, event):
+        """C3.1: колесо мыши прокручивает видимое окно при зуме > 1."""
+        if self._sync_editing and self._zoom > 1 and self._tab_total > 0:
+            delta_y = event.angleDelta().y() or event.angleDelta().x()
+            if delta_y:
+                step = max(1, int(self.view_span_samples() * 0.1))
+                self.scroll_view(-step if delta_y > 0 else step)
+                event.accept()
+                return
+        super().wheelEvent(event)
 
     def _on_sync_map_changed(self, sync_map) -> None:
         try:
@@ -266,26 +397,56 @@ class MinimapWidget(QWidget):
 
     # --- Геометрия (пересчитывается только при resize/смене данных/состояния) ---
 
+    def _ratio_to_x(self, ratio: float) -> float:
+        """C3.1: доля песни [0..1] -> x в координатах видимого окна зума."""
+        return self._inner_x + ((ratio - self._view_start_ratio) / self._view_span_ratio) * self._inner_w
+
+    def _x_to_ratio(self, x: float) -> float:
+        """C3.1: x -> доля песни [0..1] с учётом видимого окна зума."""
+        screen = (float(x) - self._inner_x) / max(1.0, self._inner_w)
+        return self._view_start_ratio + screen * self._view_span_ratio
+
+    def _update_view_ratios(self) -> None:
+        """C3.1: пересчёт видимого окна (доли 0..1) из зума и view_start_sample."""
+        if self._zoom > 1 and self._tab_total > 0:
+            span = self.view_span_samples()
+            start = max(0, min(self._view_start_sample, max(0, self._tab_total - span)))
+            self._view_start_ratio = start / float(self._tab_total)
+            self._view_span_ratio = max(1e-6, span / float(self._tab_total))
+        else:
+            self._view_start_ratio = 0.0
+            self._view_span_ratio = 1.0
+
     def _rebuild_geometry(self) -> None:
         w = float(self.width())
         h = float(self.height())
         self._inner_x = CARD_PAD
         self._inner_w = max(10.0, w - 2.0 * CARD_PAD)
-        self._body_top = BODY_TOP
-        self._body_bottom = max(BODY_TOP + 6.0, h - CARD_PAD)
+        # C3.1: полоса секций и тело масштабируются пропорционально высоте (96 px -> полоса 24 px)
+        strip_h = max(12.0, STRIP_H_REF * (h / 96.0))
+        self._strip_bottom = STRIP_TOP + strip_h
+        self._body_top = self._strip_bottom + 2.0
+        self._body_bottom = max(self._body_top + 6.0, h - CARD_PAD)
+        self._update_view_ratios()
 
         self._card_rect = QRectF(0.5, 0.5, max(1.0, w - 1.0), max(1.0, h - 1.0))
-        self._strip_rect = QRectF(self._inner_x, STRIP_TOP, self._inner_w, STRIP_BOTTOM - STRIP_TOP)
+        self._strip_rect = QRectF(self._inner_x, STRIP_TOP, self._inner_w, strip_h)
 
-        # Плашки секций + кэш обрезанных подписей
+        # Плашки секций + кэш обрезанных подписей (в координатах видимого окна)
         sec_rects = []
         sec_text_rects = []
         sec_labels = []
-        strip_h = STRIP_BOTTOM - STRIP_TOP
         for sec in self._sections:
-            x0 = self._inner_x + sec["start_ratio"] * self._inner_w
-            x1 = self._inner_x + sec["end_ratio"] * self._inner_w
-            rect = QRectF(x0, STRIP_TOP, max(2.0, min(self._inner_w, x1 - x0 - 1.0)), strip_h)
+            x0 = self._ratio_to_x(sec["start_ratio"])
+            x1 = self._ratio_to_x(sec["end_ratio"])
+            bx0 = max(self._inner_x, x0)
+            bx1 = min(self._inner_x + self._inner_w, x1)
+            if bx1 - bx0 < 1.0:
+                sec_rects.append(QRectF(bx0, STRIP_TOP, 0.0, strip_h))
+                sec_text_rects.append(QRectF(bx0, STRIP_TOP, 1.0, strip_h))
+                sec_labels.append("")
+                continue
+            rect = QRectF(bx0, STRIP_TOP, max(2.0, bx1 - bx0 - 1.0), strip_h)
             sec_rects.append(rect)
             sec_text_rects.append(QRectF(rect.left() + 3.0, rect.top(), max(1.0, rect.width() - 5.0), strip_h))
             if rect.width() >= MIN_LABEL_W:
@@ -308,8 +469,16 @@ class MinimapWidget(QWidget):
                 notes_cnt = sum(len(s.get("pos") or []) for s in chunk)
                 if notes_cnt == 0:
                     continue
-                bx = self._inner_x + (i / float(total)) * self._inner_w
-                bw = max(2.0, (step / float(total)) * self._inner_w - 0.6)
+                bx = self._ratio_to_x(i / float(total))
+                bw = max(2.0, ((step / float(total)) / self._view_span_ratio) * self._inner_w - 0.6)
+                if bx >= self._inner_x + self._inner_w:
+                    continue
+                if bx < self._inner_x:
+                    bw -= self._inner_x - bx
+                    bx = self._inner_x
+                bw = min(bw, self._inner_x + self._inner_w - bx)
+                if bw < 2.0:
+                    continue
                 bh = min(body_h - 6.0, 5.0 + (notes_cnt / float(step)) * 4.5)
                 bh = max(2.0, bh)
                 by = self._body_top + (body_h - bh) * 0.5
@@ -321,11 +490,15 @@ class MinimapWidget(QWidget):
     def _rebuild_overlay_rects(self) -> None:
         total = len(self._segments)
         body_h = self._body_bottom - self._body_top
+        right_edge = self._inner_x + self._inner_w
 
         if total > 0 and self._loop_end is not None and self._loop_end > self._loop_start:
-            lx0 = self._inner_x + (self._loop_start / float(total)) * self._inner_w
-            lx1 = self._inner_x + (min(total, self._loop_end) / float(total)) * self._inner_w
-            self._loop_rect = QRectF(lx0, self._body_top, max(4.0, lx1 - lx0), body_h)
+            lx0 = max(self._inner_x, self._ratio_to_x(self._loop_start / float(total)))
+            lx1 = min(right_edge, self._ratio_to_x(min(total, self._loop_end) / float(total)))
+            if lx1 - lx0 >= 2.0:
+                self._loop_rect = QRectF(lx0, self._body_top, max(4.0, lx1 - lx0), body_h)
+            else:
+                self._loop_rect = None
         else:
             self._loop_rect = None
 
@@ -337,14 +510,18 @@ class MinimapWidget(QWidget):
         ):
             a = min(self._drag_anchor, self._drag_current)
             b = max(self._drag_anchor, self._drag_current) + 1
-            px0 = self._inner_x + (a / float(total)) * self._inner_w
-            px1 = self._inner_x + (min(total, b) / float(total)) * self._inner_w
-            self._preview_rect = QRectF(px0, self._body_top, max(4.0, px1 - px0), body_h)
+            px0 = max(self._inner_x, self._ratio_to_x(a / float(total)))
+            px1 = min(right_edge, self._ratio_to_x(min(total, b) / float(total)))
+            if px1 - px0 >= 2.0:
+                self._preview_rect = QRectF(px0, self._body_top, max(4.0, px1 - px0), body_h)
+            else:
+                self._preview_rect = None
         else:
             self._preview_rect = None
 
         if total > 0:
-            self._playhead_x = self._inner_x + (min(total - 1, self._current_idx) / float(total)) * self._inner_w
+            px = self._ratio_to_x(min(total - 1, self._current_idx) / float(total))
+            self._playhead_x = max(self._inner_x, min(right_edge, px))
         else:
             self._playhead_x = self._inner_x
 
@@ -358,7 +535,7 @@ class MinimapWidget(QWidget):
             return False
         x = float(pos.x())
         y = float(pos.y())
-        if not (STRIP_TOP <= y <= STRIP_BOTTOM):
+        if not (STRIP_TOP <= y <= self._strip_bottom):
             return False
         return self._inner_x <= x <= (self._inner_x + self._inner_w)
 
@@ -366,7 +543,7 @@ class MinimapWidget(QWidget):
         """B5.3: индекс секции под точкой pos (только верхняя полоса), иначе None."""
         if not self._sections or not self.in_section_strip(pos):
             return None
-        ratio = (float(pos.x()) - self._inner_x) / max(1e-6, self._inner_w)
+        ratio = self._x_to_ratio(float(pos.x()))
         candidate = None
         for i, sec in enumerate(self._sections):
             if sec["start_ratio"] <= ratio:
@@ -382,7 +559,7 @@ class MinimapWidget(QWidget):
         total = len(self._segments)
         if total <= 0:
             return 0
-        ratio = (float(pos.x()) - self._inner_x) / max(1.0, self._inner_w)
+        ratio = self._x_to_ratio(float(pos.x()))
         ratio = max(0.0, min(0.9999, ratio))
         return int(ratio * total)
 
@@ -489,6 +666,8 @@ class MinimapWidget(QWidget):
         if self._sec_rects:
             p.setFont(self._sec_font)
             for i, sec in enumerate(self._sections):
+                if self._sec_rects[i].width() < 0.5:
+                    continue  # C3.1: секция вне видимого окна зума
                 pal = sec["palette"]
                 if i == self._hover_section:
                     p.setPen(self._sec_borders_hover[pal])

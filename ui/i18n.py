@@ -79,6 +79,10 @@ STRINGS: dict[str, dict[str, str]] = {
         "sync_mode_hint": "Синхронизация: ЛКМ — точка, тянуть — сдвиг, ПКМ — удалить, 2×ЛКМ — сброс",
         "sync_need_mp3": "Сначала привяжите MP3",
         "sync_points_count": "Точек синхронизации: {0}",
+        # C3.1: зум мини-карты и крупный баннер режима синхронизации
+        "sync_zoom_label": "Зум",
+        "sync_zoom_hint": "Масштаб: 1x / 2x / 4x · колесо — прокрутка · 2×ЛКМ — 1x",
+        "sync_banner_prefix": "Синхронизация",
         # C3: транспонирование (только звук, табы не меняются)
         "pitch_label": "Строй",
         "pitch_reset_btn": "Сброс строя на 0",
@@ -161,6 +165,10 @@ STRINGS: dict[str, dict[str, str]] = {
         "sync_mode_hint": "Sync: click — add point, drag — move, RMB — delete, double-click — reset",
         "sync_need_mp3": "Attach an MP3 first",
         "sync_points_count": "Sync points: {0}",
+        # C3.1: minimap zoom and large sync mode banner
+        "sync_zoom_label": "Zoom",
+        "sync_zoom_hint": "Zoom: 1x / 2x / 4x · wheel — scroll · double-click — 1x",
+        "sync_banner_prefix": "Sync",
         # C3: transpose (audio only, tabs stay unchanged)
         "pitch_label": "Transpose",
         "pitch_reset_btn": "Reset transpose to 0",

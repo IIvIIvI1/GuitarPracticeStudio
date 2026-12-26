@@ -59,6 +59,7 @@ class PointVisual:
     y_tab: int
     y_mp3: int
     hit_rect: QRect
+    visible: bool = True  # C3.1: попадает ли точка в видимое окно зума
 
 
 class SyncPointsOverlay(QWidget):
@@ -76,6 +77,12 @@ class SyncPointsOverlay(QWidget):
         self._sync_map: SyncMap = SyncMap()
         self._tab_total: int = 0
         self._mp3_total: int = 0
+
+        # C3.1: видимое окно (зум 1x/2x/4x) — 0 в span означает «весь диапазон»
+        self._view_start: int = 0
+        self._view_span: int = 0
+        self._y_tab: int = LINE_TAB_Y
+        self._y_mp3: int = LINE_MP3_Y
 
         # Кэш геометрии (только чтение в paintEvent)
         self._visuals: list[PointVisual] = []
@@ -147,36 +154,101 @@ class SyncPointsOverlay(QWidget):
         self._rebuild_visuals()
         self.update()
 
+    def set_view(self, view_start_sample: int, view_span_samples: int) -> None:
+        """C3.1: видимое окно табулатуры (в сэмплах) — зум 1x/2x/4x и прокрутка.
+
+        span <= 0 или span >= длительности -> весь диапазон (зум 1x, как раньше).
+        Точки вне окна не рисуются и не участвуют в hit-test.
+        """
+        try:
+            start = max(0, int(view_start_sample or 0))
+        except (TypeError, ValueError):
+            start = 0
+        try:
+            span = int(view_span_samples or 0)
+        except (TypeError, ValueError):
+            span = 0
+        if self._tab_total > 0 and 0 < span < self._tab_total:
+            start = max(0, min(start, self._tab_total - span))
+            self._view_start = start
+            self._view_span = span
+        else:
+            self._view_start = 0
+            self._view_span = 0
+        self._rebuild_visuals()
+        self.update()
+
+    def _view_bounds(self, total: int) -> tuple:
+        """(start, span) видимого окна оси total; (0, 0) = весь диапазон."""
+        if total <= 0 or self._view_span <= 0 or self._view_span >= total:
+            return 0, 0
+        start = max(0, min(self._view_start, total - self._view_span))
+        return start, self._view_span
+
+    def _mp3_view_bounds(self) -> tuple:
+        """Окно MP3, соответствующее видимому окну Tab (через SyncMap)."""
+        if self._mp3_total <= 0 or self._tab_total <= 0 or self._view_span <= 0:
+            return 0, 0
+        if self._view_span >= self._tab_total:
+            return 0, 0
+        start_t = max(0, min(self._view_start, self._tab_total - self._view_span))
+        end_t = min(self._tab_total, start_t + self._view_span)
+        m0 = int(round(self._sync_map.tab_to_mp3(start_t)))
+        m1 = int(round(self._sync_map.tab_to_mp3(end_t)))
+        m0 = max(0, min(m0, self._mp3_total - 1))
+        m1 = max(m0 + 1, min(m1, self._mp3_total))
+        if (m1 - m0) >= self._mp3_total:
+            return 0, 0
+        return m0, m1 - m0
+
     # --- Геометрия (пересчёт вне paintEvent) ---
 
     def _inner_w(self) -> float:
         return max(1.0, float(self.width()) - 2.0 * PAD_X)
 
-    def _sample_to_x(self, sample: int, total: int, inner_w: float) -> int:
+    def _sample_to_x(
+        self, sample: int, total: int, inner_w: float, view_start: int = 0, view_span: int = 0
+    ) -> int:
         if total <= 0:
             return int(round(PAD_X))
-        ratio = max(0.0, min(1.0, float(sample) / float(total)))
+        if view_span > 0:
+            ratio = (float(sample) - float(view_start)) / float(view_span)
+        else:
+            ratio = float(sample) / float(total)
+        ratio = max(0.0, min(1.0, ratio))
         return int(round(PAD_X + ratio * inner_w))
 
-    def _x_to_sample(self, x: int, total: int, inner_w: float) -> int:
+    def _x_to_sample(
+        self, x: int, total: int, inner_w: float, view_start: int = 0, view_span: int = 0
+    ) -> int:
         if total <= 0:
             return 0
         ratio = (float(x) - PAD_X) / max(1.0, inner_w)
         ratio = max(0.0, min(0.9999999, ratio))
+        if view_span > 0:
+            return max(0, min(total - 1, int(view_start + ratio * view_span)))
         return max(0, min(total - 1, int(ratio * total)))
 
     def _rebuild_visuals(self) -> None:
         inner_w = self._inner_w()
         self._line_x0 = int(round(PAD_X))
         self._line_x1 = int(round(PAD_X + inner_w))
+        # C3.1: линии Tab/MP3 масштабируются по высоте (48 px -> 24/36, 96 px -> 48/72)
+        h = int(self.height() or 48)
+        self._y_tab = max(LINE_TAB_Y, int(round(h * 0.5)))
+        self._y_mp3 = max(LINE_MP3_Y, int(round(h * 0.75)))
+        tab_start, tab_span = self._view_bounds(self._tab_total)
+        mp3_start, mp3_span = self._mp3_view_bounds()
         visuals: list[PointVisual] = []
         mp3_xs: list[int] = []
         for i, p in enumerate(self._sync_map.points):
-            x = self._sample_to_x(p.tab_sample, self._tab_total, inner_w)
-            mx = self._sample_to_x(p.mp3_sample, self._mp3_total, inner_w)
+            x = self._sample_to_x(p.tab_sample, self._tab_total, inner_w, tab_start, tab_span)
+            mx = self._sample_to_x(p.mp3_sample, self._mp3_total, inner_w, mp3_start, mp3_span)
+            tab_visible = tab_span == 0 or (tab_start <= p.tab_sample < tab_start + tab_span)
+            mp3_visible = mp3_span == 0 or (mp3_start <= p.mp3_sample < mp3_start + mp3_span)
             rect = QRect(
                 x - POINT_RADIUS,
-                LINE_TAB_Y - POINT_RADIUS,
+                self._y_tab - POINT_RADIUS,
                 POINT_RADIUS * 2,
                 POINT_RADIUS * 2,
             )
@@ -186,9 +258,10 @@ class SyncPointsOverlay(QWidget):
                     tab_sample=p.tab_sample,
                     mp3_sample=p.mp3_sample,
                     x=x,
-                    y_tab=LINE_TAB_Y,
-                    y_mp3=LINE_MP3_Y,
+                    y_tab=self._y_tab,
+                    y_mp3=self._y_mp3,
                     hit_rect=rect,
+                    visible=bool(tab_visible and mp3_visible),
                 )
             )
             mp3_xs.append(mx)
@@ -224,6 +297,8 @@ class SyncPointsOverlay(QWidget):
         mp3_xs = self._mp3_xs
         for i in range(len(visuals)):
             v = visuals[i]
+            if not v.visible:
+                continue  # C3.1: точки вне видимого окна зума не хит-тестятся
             if abs(py - v.y_tab) <= HIT_TOLERANCE and abs(px - v.x) <= HIT_TOLERANCE:
                 return i, ANCHOR_TAB
             mx = mp3_xs[i] if i < len(mp3_xs) else v.x
@@ -248,7 +323,8 @@ class SyncPointsOverlay(QWidget):
         if self._tab_total <= 0:
             return False
         inner_w = self._inner_w()
-        tab = self._x_to_sample(int(x), self._tab_total, inner_w)
+        tab_start, tab_span = self._view_bounds(self._tab_total)
+        tab = self._x_to_sample(int(x), self._tab_total, inner_w, tab_start, tab_span)
         mp3 = int(self._sync_map.tab_to_mp3(tab))  # пустая карта -> identity
         if self._mp3_total > 0:
             mp3 = max(0, min(mp3, self._mp3_total - 1))
@@ -266,7 +342,8 @@ class SyncPointsOverlay(QWidget):
         if not (0 <= index < n) or self._tab_total <= 0:
             return False
         inner_w = self._inner_w()
-        tab = self._x_to_sample(int(new_x), self._tab_total, inner_w)
+        tab_start, tab_span = self._view_bounds(self._tab_total)
+        tab = self._x_to_sample(int(new_x), self._tab_total, inner_w, tab_start, tab_span)
         lo = points[index - 1].tab_sample + 1 if index > 0 else 0
         hi = points[index + 1].tab_sample - 1 if index + 1 < n else self._tab_total - 1
         if hi < lo:
@@ -288,7 +365,8 @@ class SyncPointsOverlay(QWidget):
         if not (0 <= index < n) or self._mp3_total <= 0:
             return False
         inner_w = self._inner_w()
-        mp3 = self._x_to_sample(int(new_x), self._mp3_total, inner_w)
+        mp3_start, mp3_span = self._mp3_view_bounds()
+        mp3 = self._x_to_sample(int(new_x), self._mp3_total, inner_w, mp3_start, mp3_span)
         lo = points[index - 1].mp3_sample + 1 if index > 0 else 0
         hi = points[index + 1].mp3_sample - 1 if index + 1 < n else self._mp3_total - 1
         if hi < lo:
@@ -406,11 +484,11 @@ class SyncPointsOverlay(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing, True)
 
-        # Две линии времени: Tab (сверху) и MP3 (снизу)
+        # Две линии времени: Tab (сверху) и MP3 (снизу); C3.1 — y из кэша (масштаб по высоте)
         p.setPen(self._pen_line_tab)
-        p.drawLine(self._line_x0, LINE_TAB_Y, self._line_x1, LINE_TAB_Y)
+        p.drawLine(self._line_x0, self._y_tab, self._line_x1, self._y_tab)
         p.setPen(self._pen_line_mp3)
-        p.drawLine(self._line_x0, LINE_MP3_Y, self._line_x1, LINE_MP3_Y)
+        p.drawLine(self._line_x0, self._y_mp3, self._line_x1, self._y_mp3)
 
         visuals = self._visuals
         mp3_xs = self._mp3_xs
@@ -423,6 +501,8 @@ class SyncPointsOverlay(QWidget):
 
         for i in range(len(visuals)):
             v = visuals[i]
+            if not v.visible:
+                continue  # C3.1: точки вне видимого окна зума не рисуются
             mx = mp3_xs[i] if i < len(mp3_xs) else v.x
 
             # Штриховая связь между якорями Tab и MP3

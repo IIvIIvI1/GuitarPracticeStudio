@@ -328,7 +328,7 @@ class MinimapHitTestTests(unittest.TestCase):
         w.mark_error(1)
         w.mark_error(1)
         pix = w.grab()
-        self.assertEqual((pix.width(), pix.height()), (400, 48))
+        self.assertEqual((pix.width(), pix.height()), (400, 96))  # C3.1: высота мини-карты 96 px
 
         w.set_song_data([], [])
         w.grab()  # пустые данные — тоже без падения

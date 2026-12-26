@@ -6,16 +6,16 @@ from PySide6.QtCore import Qt, QPointF, QRect, QRectF, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QLinearGradient, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
-# Единая приглушённая тёплая палитра струн (совпадает с fretboard_widget)
-STRING_COLORS = [
-    "#6ab5d6",  # 1 E
-    "#5ebfa0",  # 2 B
-    "#a595d8",  # 3 G
-    "#dc8ca8",  # 4 D
-    "#e2b45f",  # 5 A
-    "#e08a90",  # 6 E
-]
+# C3.1: единая палитра струн с грифом (ui/widgets/fretboard_widget.py)
+from ui.widgets.fretboard_widget import STRING_COLORS  # noqa: F401  (реэкспорт для тестов)
+
 OPEN_NAMES = ["1 E", "2 B", "3 G", "4 D", "5 A", "6 E"]
+
+
+def _contrast_text(color: QColor) -> QColor:
+    """C3.1: контрастный текст на капсуле (светлая струна -> тёмный, тёмная -> #f5eee6)."""
+    lum = 0.299 * color.red() + 0.587 * color.green() + 0.114 * color.blue()
+    return QColor("#12100e") if lum >= 140.0 else QColor("#f5eee6")
 
 _TECH_BADGE = {
     "bend": "B",
@@ -35,6 +35,13 @@ class ScrollTrackWidget(QWidget):
     RULER_H = 32.0
     BASE_PX_PER_BEAT = 100.0
     PH_GLOW_HALF_W = 22.0
+    # C3.1: ровно 3 такта на всю ширину дорожки (+33% к прежним 4 тактам)
+    VISIBLE_BARS = 3.0
+    # C3.1: компактные скруглённые капсулы нот
+    CAPSULE_H = 30.0
+    CAPSULE_R = 6.0
+    CAPSULE_W_WIDE = 34.0
+    CAPSULE_W_NARROW = 26.0
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -125,6 +132,42 @@ class ScrollTrackWidget(QWidget):
         self._pen_hover_border = QPen(self._c_hover_border, 2.0)
         self._pen_sel_border = QPen(self._c_sel_border, 3.0)
 
+        # --- C3.1: кэш капсул нот и подсветки активной струны (только чтение в paintEvent) ---
+        self._pen_loop_edge = QPen(self._c_loop_edge, 1.5)
+        self._brush_glow_act = QBrush(self._ph_grad_act)
+        self._brush_glow_idle = QBrush(self._ph_grad_idle)
+
+        self._cap_future_fill = QBrush(QColor("#151210"))
+        self._cap_future_pen: list[QPen] = []
+        self._cap_future_text: list[QColor] = []
+        self._cap_played_fill: list[QColor] = []
+        self._cap_played_pen: list[QPen] = []
+        self._cap_active_fill: list[QColor] = []
+        self._cap_active_pen: list[QPen] = []
+        self._cap_active_text: list[QColor] = []
+        self._str_hl_pen: list[QPen] = []
+        self._str_glow_brush: list[QBrush] = []
+        for c in self._qcolors:
+            r, g, b = c.red(), c.green(), c.blue()
+            self._cap_future_pen.append(QPen(c, 1.6))
+            self._cap_future_text.append(QColor(c))
+            self._cap_played_fill.append(QColor(r, g, b, 65))
+            self._cap_played_pen.append(QPen(QColor(r, g, b, 130), 1.2))
+            self._cap_active_fill.append(QColor(r, g, b))
+            self._cap_active_pen.append(QPen(c, 1.6))
+            self._cap_active_text.append(_contrast_text(c))
+            grad = QLinearGradient(0.0, 0.0, 0.0, 12.0)
+            grad.setColorAt(0.0, QColor(r, g, b, 0))
+            grad.setColorAt(0.5, QColor(r, g, b, 55))
+            grad.setColorAt(1.0, QColor(r, g, b, 0))
+            self._str_glow_brush.append(QBrush(grad))
+            self._str_hl_pen.append(QPen(QColor(r, g, b, 235), 1.8))
+
+        # Активные струны под курсором (обновляются в set_position/set_window)
+        self._active_strings: tuple = ()
+        self._prev_active_strings: tuple = ()
+        self._max_item_dur: float = 0.0
+
     @property
     def playhead_x(self) -> float:
         w = max(560.0, float(self.width()))
@@ -149,13 +192,10 @@ class ScrollTrackWidget(QWidget):
     def _recompute_auto_zoom(self) -> None:
         if not self._auto_zoom_enabled:
             return
-        sec = max(1.0, float(self._auto_zoom_seconds))
-        bpm = max(20, int(self.bpm or 120))
-        beats_ahead = sec * bpm / 60.0
+        # C3.1: ровно 3 такта на всю ширину дорожки (от x=56 до правого края)
         w = max(560.0, float(self.width()))
-        ph_x = self.playhead_x
-        avail = max(1.0, w - ph_x - 60.0)
-        px_needed = avail / max(1.0, beats_ahead)
+        bpb = max(1.0, float(self.beats_per_bar))
+        px_needed = max(1.0, (w - 56.0)) / (self.VISIBLE_BARS * bpb)
         factor = px_needed / self.BASE_PX_PER_BEAT
         self.zoom_factor = max(0.30, min(1.25, float(factor)))
         self.px_per_beat = self.BASE_PX_PER_BEAT * self.zoom_factor
@@ -179,6 +219,8 @@ class ScrollTrackWidget(QWidget):
 
     def set_beats_per_bar(self, beats: float) -> None:
         self.beats_per_bar = max(1.0, float(beats or 4.0))
+        if self._auto_zoom_enabled:
+            self._recompute_auto_zoom()
         self.update()
 
     def set_string_labels(self, labels: list[str]) -> None:
@@ -194,23 +236,71 @@ class ScrollTrackWidget(QWidget):
     def set_window(self, items: list) -> None:
         self._items = list(items or [])
         self._item_offsets = [float(it[0]) for it in self._items]
+        self._max_item_dur = max((float(it[2]) for it in self._items), default=0.0)
+        self._prev_active_strings = ()
+        self._active_strings = self._compute_active_strings(self.current_beat)
         self.repaint()
+
+    def _compute_active_strings(self, beat: float) -> tuple:
+        """C3.1: индексы струн (0-based), на которых под курсором звучит нота."""
+        if not self._items:
+            return ()
+        lo = bisect.bisect_left(self._item_offsets, beat - self._max_item_dur - 1e-6)
+        hi = bisect.bisect_right(self._item_offsets, beat)
+        found: list[int] = []
+        for i in range(lo, hi):
+            item = self._items[i]
+            offset, pos, dur = item[0], item[1], item[2]
+            if not pos or not (offset <= beat < (offset + dur)):
+                continue
+            for st, _fr in pos:
+                if 1 <= st <= self._string_rows and (st - 1) not in found:
+                    found.append(st - 1)
+        return tuple(sorted(found))
+
+    def _active_string_dirty_rect(self) -> QRect:
+        """C3.1: dirty rect по предыдущей и новой активной струне (±8 px ореола)."""
+        rows = set(self._active_strings) | set(self._prev_active_strings)
+        if not rows:
+            return QRect()
+        ys = [self._string_y(r) for r in rows]
+        y0 = max(0, int(min(ys) - 8.0))
+        y1 = int(max(ys) + 8.0)
+        return QRect(0, y0, int(self.width()), max(1, y1 - y0))
+
+    def _capsule_rect(self, x: float, y: float, fret: int) -> QRectF:
+        """C3.1: геометрия капсулы ноты (общая для отрисовки и hit-test)."""
+        is_drum_note = 27 <= fret <= 87
+        bw = self.CAPSULE_W_WIDE if (fret >= 10 and not is_drum_note) else self.CAPSULE_W_NARROW
+        return QRectF(x - bw * 0.5, y - self.CAPSULE_H * 0.5, bw, self.CAPSULE_H)
 
     def set_position(self, target_beat: float, bpm: int, snap: bool = False) -> None:
         prev_bpm = self.bpm
         prev_beat = self.current_beat
         self.bpm = max(15, int(bpm or 120))
         self.current_beat = float(target_beat)
+        new_active = self._compute_active_strings(self.current_beat)
+        if new_active != self._active_strings:
+            self._prev_active_strings = self._active_strings
+            self._active_strings = new_active
         if self.bpm != prev_bpm or abs(self.current_beat - prev_beat) > 1e-6:
             self.update()
         else:
-            self.update(self._playhead_dirty_rect())
+            rect = self._playhead_dirty_rect()
+            active_rect = self._active_string_dirty_rect()
+            if not active_rect.isEmpty():
+                rect = rect.united(active_rect)
+            self.update(rect)
 
     def show_paused(self, bpm: int, beat: float) -> None:
         self.set_position(beat, bpm, snap=True)
 
     def stop(self) -> None:
-        self.update(self._playhead_dirty_rect())
+        rect = self._playhead_dirty_rect()
+        active_rect = self._active_string_dirty_rect()
+        if not active_rect.isEmpty():
+            rect = rect.united(active_rect)
+        self.update(rect)
 
     def set_loop_zone(self, start_beat: float, end_beat: float, active: bool = True) -> None:
         """Зона петли A–B на дорожке. Вызывается из main_window."""
@@ -263,9 +353,7 @@ class ScrollTrackWidget(QWidget):
                 if not (1 <= st <= self._string_rows):
                     continue
                 y = self._string_y(st - 1)
-                is_drum_note = 27 <= fr <= 87
-                bw = 38.0 if (fr >= 10 and not is_drum_note) else 31.0
-                rect = QRectF(x - bw * 0.5, y - 19.0, bw, 38.0)
+                rect = self._capsule_rect(x, y, int(fr))
                 if rect.contains(pos):
                     return (float(offset), int(st), int(fr))
         return None
@@ -346,7 +434,7 @@ class ScrollTrackWidget(QWidget):
                 x1l = min(w - 2.0, lx1)
                 if x1l > x0l:
                     p.fillRect(QRectF(x0l, rh + 1.0, x1l - x0l, h - rh - 2.0), self._c_loop_fill)
-                p.setPen(QPen(self._c_loop_edge, 1.5))
+                p.setPen(self._pen_loop_edge)
                 if 54.0 <= lx0 <= w - 2.0:
                     p.drawLine(QPointF(lx0, rh + 1.0), QPointF(lx0, h - 2.0))
                 if 54.0 <= lx1 <= w - 2.0:
@@ -378,12 +466,12 @@ class ScrollTrackWidget(QWidget):
         visible_items = self._items[i_start:i_end]
 
         any_active = any(item[0] <= elapsed < (item[0] + item[2]) and item[1] for item in visible_items)
-        glow_grad = self._ph_grad_act if any_active else self._ph_grad_idle
+        glow_brush = self._brush_glow_act if any_active else self._brush_glow_idle
         p.save()
         p.translate(ph_x - self.PH_GLOW_HALF_W, 0.0)
         p.fillRect(
             QRectF(0.0, rh + 1.0, self.PH_GLOW_HALF_W * 2.0, h - rh - 3.0),
-            QBrush(glow_grad),
+            glow_brush,
         )
         p.restore()
 
@@ -422,6 +510,21 @@ class ScrollTrackWidget(QWidget):
             p.setPen(self._qcolors[i % len(self._qcolors)])
             p.drawText(QRectF(8.0, y - 12.0, 42.0, 24.0), Qt.AlignVCenter | Qt.AlignLeft, self._open_names[i])
 
+        # --- C3.1: подсветка активных струн (полоса 1.8 px + мягкий ореол из кэша) ---
+        if self._active_strings:
+            glow_w = max(0.0, w - 56.0)
+            for r in self._active_strings:
+                if not (0 <= r < self._string_rows):
+                    continue
+                y = string_ys[r]
+                ci = r % len(self._qcolors)
+                p.save()
+                p.translate(54.0, y - 6.0)
+                p.fillRect(QRectF(0.0, 0.0, glow_w, 12.0), self._str_glow_brush[ci])
+                p.restore()
+                p.setPen(self._str_hl_pen[ci])
+                p.drawLine(QPointF(54.0, y), QPointF(w - 2.0, y))
+
         p.setFont(self._font_tab)
         for item in visible_items:
             offset, pos, dur = item[0], item[1], item[2]
@@ -455,27 +558,26 @@ class ScrollTrackWidget(QWidget):
                 if not (1 <= st <= self._string_rows):
                     continue
                 y = string_ys[st - 1]
-                is_drum_note = 27 <= fr <= 87
-                bw = 38.0 if (fr >= 10 and not is_drum_note) else 31.0
-                rect = QRectF(x - bw * 0.5, y - 19.0, bw, 38.0)
+                ci = (st - 1) % len(self._qcolors)
+                rect = self._capsule_rect(x, y, int(fr))
                 if active:
                     p.setBrush(Qt.NoBrush)
                     p.setPen(self._pen_act_halo)
-                    p.drawRect(rect.adjusted(-3.0, -3.0, 3.0, 3.0))
-                    p.fillRect(rect, self._c_act_fill)
-                    p.setPen(self._pen_act_border)
-                    p.drawRect(rect)
-                    p.setPen(self._c_act_text)
+                    p.drawRoundedRect(rect.adjusted(-3.0, -3.0, 3.0, 3.0), self.CAPSULE_R, self.CAPSULE_R)
+                    p.setBrush(self._cap_active_fill[ci])
+                    p.setPen(self._cap_active_pen[ci])
+                    p.drawRoundedRect(rect, self.CAPSULE_R, self.CAPSULE_R)
+                    p.setPen(self._cap_active_text[ci])
                 elif played:
-                    p.fillRect(rect, self._c_played_fill)
-                    p.setPen(self._c_played_border)
-                    p.drawRect(rect)
+                    p.setBrush(self._cap_played_fill[ci])
+                    p.setPen(self._cap_played_pen[ci])
+                    p.drawRoundedRect(rect, self.CAPSULE_R, self.CAPSULE_R)
                     p.setPen(self._c_played_text)
                 else:
-                    p.fillRect(rect, self._qcolors[(st - 1) % len(self._qcolors)])
-                    p.setPen(self._c_fut_border)
-                    p.drawRect(rect)
-                    p.setPen(self._c_fut_text)
+                    p.setBrush(self._cap_future_fill)
+                    p.setPen(self._cap_future_pen[ci])
+                    p.drawRoundedRect(rect, self.CAPSULE_R, self.CAPSULE_R)
+                    p.setPen(self._cap_future_text[ci])
                 if 27 <= fr <= 87:
                     p.drawText(rect, Qt.AlignCenter, "×" if fr >= 42 else "●")
                 else:
@@ -484,12 +586,12 @@ class ScrollTrackWidget(QWidget):
                 if self._selected_note == (float(offset), st, fr):
                     p.setBrush(Qt.NoBrush)
                     p.setPen(self._pen_sel_border)
-                    p.drawRect(rect.adjusted(-2.5, -2.5, 2.5, 2.5))
+                    p.drawRoundedRect(rect.adjusted(-2.5, -2.5, 2.5, 2.5), self.CAPSULE_R + 2.0, self.CAPSULE_R + 2.0)
 
                 if self._hover_hit == (float(offset), st, fr):
                     p.setBrush(Qt.NoBrush)
                     p.setPen(self._pen_hover_border)
-                    p.drawRect(rect.adjusted(-1.0, -1.0, 1.0, 1.0))
+                    p.drawRoundedRect(rect.adjusted(-1.0, -1.0, 1.0, 1.0), self.CAPSULE_R + 1.0, self.CAPSULE_R + 1.0)
 
                 tech_key = tech_map.get(f"{st}:{fr}", "")
                 badge_txt = _TECH_BADGE.get(tech_key, "")

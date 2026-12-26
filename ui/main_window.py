@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QScrollBar,
     QSlider,
     QSplitter,
     QVBoxLayout,
@@ -42,6 +43,7 @@ from ui.settings_dialog import SettingsDialog
 from ui.song_adapter import sample_to_segment_and_beat, sections_to_minimap, track_to_view_segments
 from ui.widgets.fretboard_widget import FretboardWidget
 from ui.widgets.minimap_widget import MinimapWidget
+from ui.widgets.minimap_zoom_bar import MinimapZoomBar
 from ui.widgets.mixer_widget import MixerWidget
 from ui.widgets.mp3_controls_widget import MP3_FILTER
 from ui.widgets.scroll_track_widget import ScrollTrackWidget
@@ -70,6 +72,17 @@ QFrame.WarnBanner {
     background-color: #3a2010;
     border: 1px solid #b45309;
     border-radius: 8px;
+}
+/* C3.1: крупный баннер режима синхронизации над мини-картой */
+QFrame.SyncBanner {
+    background-color: #1a1613;
+    border: 1px solid #10b981;
+    border-radius: 8px;
+}
+QLabel.SyncBannerText {
+    color: #f5eee6;
+    font-size: 13px;
+    font-weight: 600;
 }
 QLabel { color: #f5eee6; }
 QLabel.Muted { color: #9c9186; font-size: 11px; }
@@ -724,13 +737,44 @@ class MainWindow(QMainWindow):
         ghl.addWidget(self.hud_hint_lbl)
         main_lay.addWidget(self.guitar_hud)
 
-        # ===== Мини-карта =====
+        # ===== C3.1: крупный баннер-подсказка режима синхронизации =====
+        self.sync_banner = QFrame()
+        self.sync_banner.setProperty("class", "SyncBanner")
+        self.sync_banner.setVisible(False)
+        sbl = QHBoxLayout(self.sync_banner)
+        sbl.setContentsMargins(12, 6, 12, 6)
+        self.sync_banner_lbl = QLabel("")
+        self.sync_banner_lbl.setProperty("class", "SyncBannerText")
+        self.sync_banner_lbl.setWordWrap(True)
+        sbl.addWidget(self.sync_banner_lbl, 1)
+        main_lay.addWidget(self.sync_banner)
+
+        # ===== Мини-карта + панель зума 1x/2x/4x (C3.1) =====
         self.minimap = MinimapWidget()
         self.minimap.seekSegment.connect(self._jump_to_segment)
         self.minimap.seekSection.connect(self._jump_to_segment)
         self.minimap.loopRangeSelected.connect(self._on_minimap_loop_range)
         self.minimap.sync_map_changed.connect(self._on_minimap_sync_map_changed)
-        main_lay.addWidget(self.minimap)
+        self.minimap.zoom_changed.connect(self._on_minimap_zoom_changed)
+        self.minimap.view_changed.connect(self._on_minimap_view_changed)
+
+        self.minimap_zoom = MinimapZoomBar()
+        self.minimap_zoom.setMinimumHeight(96)
+        self.minimap_zoom.setVisible(False)
+        self.minimap_zoom.zoom_changed.connect(self._on_zoom_bar_changed)
+
+        minimap_row = QHBoxLayout()
+        minimap_row.setContentsMargins(0, 0, 0, 0)
+        minimap_row.setSpacing(6)
+        minimap_row.addWidget(self.minimap, 1)
+        minimap_row.addWidget(self.minimap_zoom)
+        main_lay.addLayout(minimap_row)
+
+        self.minimap_scroll = QScrollBar(Qt.Horizontal)
+        self.minimap_scroll.setFocusPolicy(Qt.NoFocus)
+        self.minimap_scroll.setVisible(False)
+        self.minimap_scroll.valueChanged.connect(self._on_minimap_scrollbar_moved)
+        main_lay.addWidget(self.minimap_scroll)
 
         # ===== Дорожки табов (A и B) =====
         self.track_splitter = QSplitter(Qt.Vertical)
@@ -1005,6 +1049,7 @@ class MainWindow(QMainWindow):
         self.pos_lbl.setText(self._safe_tr("ready_hint", "Готово", "Ready"))
         self._refresh_resume_button()
         self.minimap.set_language(self.lang)
+        self.minimap_zoom.set_language(self.lang)
         self.mixer_panel.mp3_panel.set_language(self.lang)
         self.mixer_panel.pitch_panel.set_language(self.lang)
         self._sync_minimap_loop_visuals()
@@ -1016,7 +1061,7 @@ class MainWindow(QMainWindow):
         self.btn_zoom_out.setToolTip("Уменьшить масштаб" if L == "ru" else "Zoom out")
         self.btn_zoom_in.setToolTip("Увеличить масштаб" if L == "ru" else "Zoom in")
         self.btn_auto_zoom.setToolTip(
-            "Авто-масштаб (впереди ~5 сек)" if L == "ru" else "Auto zoom (~5s ahead)"
+            "Авто-масштаб (впереди 3 такта)" if L == "ru" else "Auto zoom (3 bars ahead)"
         )
 
         if self.guitar_mode:
@@ -1072,14 +1117,9 @@ class MainWindow(QMainWindow):
         focus_txt = ""
         if self.focus_mode:
             focus_txt = f" · {self._safe_tr('focus_hint', 'Фокус: F11/Esc — вернуть карточки', 'Focus: F11/Esc to restore panels')}"
-        # C2: подсказка режима редактирования опорных точек синхронизации
+        # C2/C3.1: в статус-баре только счётчик точек (подсказка — в крупном баннере)
         sync_edit_txt = ""
         if getattr(self, "sync_edit_mode", False):
-            hint = self._safe_tr(
-                "sync_mode_hint",
-                "Синхронизация: ЛКМ — точка, тянуть — сдвиг, ПКМ — удалить, 2×ЛКМ — сброс",
-                "Sync: click — add point, drag — move, RMB — delete, double-click — reset",
-            )
             try:
                 n = len(self.minimap.sync_overlay.sync_map.points)
             except Exception:
@@ -1091,7 +1131,10 @@ class MainWindow(QMainWindow):
                 cnt = cnt_tpl.format(n)
             except Exception:
                 cnt = str(n)
-            sync_edit_txt = f" · {hint} · {cnt}"
+            sync_edit_txt = f" · {cnt}"
+        banner_sync = getattr(self, "_sync_sync_banner", None)
+        if callable(banner_sync):
+            banner_sync()
         self.status_info_lbl.setText(
             f"{mix_txt} · {met_txt}{ci_txt}{lp_txt}{sync_txt}{pitch_txt}{focus_txt}{sync_edit_txt}"
         )
@@ -1461,6 +1504,14 @@ class MainWindow(QMainWindow):
     def _on_toggle_guitar_mode(self, active: bool) -> None:
         self.guitar_mode = bool(active)
         self.minimap.setVisible(not active)
+        if active:
+            # C3.1: вместе с мини-картой скрываем панель зума и скроллбар
+            if getattr(self, "minimap_zoom", None) is not None:
+                self.minimap_zoom.setVisible(False)
+            if getattr(self, "minimap_scroll", None) is not None:
+                self.minimap_scroll.setVisible(False)
+        else:
+            self._sync_minimap_zoom_controls()
         self.guitar_hud.setVisible(active)
         if active:
             self.mixer_panel.setVisible(False)
@@ -1695,12 +1746,14 @@ class MainWindow(QMainWindow):
                     self._safe_tr("sync_need_mp3", "Сначала привяжите MP3", "Attach an MP3 first")
                 )
                 self.warn_banner.setVisible(True)
+                self._sync_minimap_zoom_controls()
                 self._update_mix_summary()
                 return
         self.sync_edit_mode = enabled
         self.minimap.set_sync_editing_enabled(enabled)
         if enabled:
             self._sync_sync_overlay_from_transport()
+        self._sync_minimap_zoom_controls()
         self._update_mix_summary()
 
     def _on_reset_sync_points(self) -> None:
@@ -1712,6 +1765,77 @@ class MainWindow(QMainWindow):
                 pass
         self.minimap.set_sync_map(SyncMap())
         self._update_mix_summary()
+
+    # --- C3.1: крупный баннер-подсказка и зум мини-карты ---
+
+    def _sync_sync_banner(self) -> None:
+        """Баннер-подсказка виден только в режиме редактирования синхронизации."""
+        banner = getattr(self, "sync_banner", None)
+        if banner is None:
+            return
+        if not getattr(self, "sync_edit_mode", False):
+            banner.setVisible(False)
+            return
+        prefix = self._safe_tr("sync_banner_prefix", "Синхронизация", "Sync")
+        hint = self._safe_tr(
+            "sync_mode_hint",
+            "Синхронизация: ЛКМ — точка, тянуть — сдвиг, ПКМ — удалить, 2×ЛКМ — сброс",
+            "Sync: click — add point, drag — move, RMB — delete, double-click — reset",
+        )
+        lbl = getattr(self, "sync_banner_lbl", None)
+        if lbl is not None:
+            lbl.setText(f"{prefix}: {hint}")
+        banner.setVisible(True)
+
+    def _sync_minimap_zoom_controls(self) -> None:
+        """Панель зума видна только в режиме синхронизации; скроллбар — при зуме > 1."""
+        zoom_bar = getattr(self, "minimap_zoom", None)
+        scroll = getattr(self, "minimap_scroll", None)
+        minimap = getattr(self, "minimap", None)
+        active = bool(getattr(self, "sync_edit_mode", False))
+        level = int(minimap.zoom_level()) if minimap is not None else 1
+        if zoom_bar is not None:
+            zoom_bar.setVisible(active)
+            if active:
+                zoom_bar.set_zoom(level)
+        if scroll is not None and minimap is not None:
+            show_scroll = active and level > 1
+            if show_scroll:
+                total = int(getattr(minimap, "_tab_total", 0) or 0)
+                span = int(minimap.view_span_samples() or 0)
+                scroll.blockSignals(True)
+                try:
+                    scroll.setRange(0, max(0, total - span))
+                    scroll.setPageStep(max(1, span))
+                    scroll.setSingleStep(max(1, span // 20))
+                    scroll.setValue(int(minimap.view_start_sample()))
+                finally:
+                    scroll.blockSignals(False)
+            scroll.setVisible(show_scroll)
+
+    def _on_minimap_zoom_changed(self, level: int) -> None:
+        if getattr(self, "minimap_zoom", None) is not None:
+            self.minimap_zoom.set_zoom(int(level))
+        self._sync_minimap_zoom_controls()
+
+    def _on_zoom_bar_changed(self, level: int) -> None:
+        if getattr(self, "minimap", None) is not None:
+            self.minimap.set_zoom(int(level))
+        self._sync_minimap_zoom_controls()
+
+    def _on_minimap_view_changed(self, sample: int) -> None:
+        scroll = getattr(self, "minimap_scroll", None)
+        if scroll is None:
+            return
+        scroll.blockSignals(True)
+        try:
+            scroll.setValue(int(sample))
+        finally:
+            scroll.blockSignals(False)
+
+    def _on_minimap_scrollbar_moved(self, value: int) -> None:
+        if getattr(self, "minimap", None) is not None:
+            self.minimap.set_view_start_sample(int(value))
 
     # --- Упражнения ---
 

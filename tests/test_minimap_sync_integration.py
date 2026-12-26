@@ -171,7 +171,7 @@ class SyncEditingModeTests(MinimapSyncBase):
         self.assertEqual(self.sync_maps, [], "программная установка карты молчит")
 
         overlay = self.minimap.sync_overlay
-        QTest.mouseClick(overlay, Qt.LeftButton, pos=QPoint(200, 24))
+        QTest.mouseClick(overlay, Qt.LeftButton, pos=QPoint(200, 48))  # C3.1: линия Tab при 96 px
         self.assertEqual(len(self.sync_maps), 1, "мини-карта реэмитит sync_map_changed")
         self.assertIsInstance(self.sync_maps[0], SyncMap)
         self.assertEqual(len(self.sync_maps[0].points), 1)
@@ -217,6 +217,10 @@ class _SyncHost:
         self.warn_lbl = QLabel("")
         self.warn_banner = QFrame()
         self.warn_banner.setVisible(False)
+        # C3.1: крупный баннер-подсказка режима синхронизации
+        self.sync_banner = QFrame()
+        self.sync_banner.setVisible(False)
+        self.sync_banner_lbl = QLabel("")
         self.status_info_lbl = QLabel("")
         self.track_mix_mode = 0
         self.metro_mode_idx = 0
@@ -235,6 +239,8 @@ class _SyncHost:
     _on_toggle_sync_edit_mode = MainWindow._on_toggle_sync_edit_mode
     _set_sync_edit_mode = MainWindow._set_sync_edit_mode
     _on_reset_sync_points = MainWindow._on_reset_sync_points
+    _sync_sync_banner = MainWindow._sync_sync_banner
+    _sync_minimap_zoom_controls = MainWindow._sync_minimap_zoom_controls
 
 
 class SyncModeWiringTests(unittest.TestCase):
@@ -256,11 +262,14 @@ class SyncModeWiringTests(unittest.TestCase):
         self.assertEqual(len(host.minimap.sync_overlay.visuals), 2)
         text = host.status_info_lbl.text()
         self.assertIn("Точек синхронизации: 2", text, "счётчик точек в статус-баре")
-        self.assertIn("ЛКМ", text, "подсказка управления в статус-баре")
+        self.assertNotIn("ЛКМ", text, "C3.1: подсказка больше не дублируется в статус-баре")
+        self.assertTrue(host.sync_banner.isVisible(), "C3.1: крупный баннер показан")
+        self.assertIn("ЛКМ", host.sync_banner_lbl.text(), "подсказка управления — в баннере")
 
         host._set_sync_edit_mode(False)
         self.assertFalse(host.sync_edit_mode)
         self.assertFalse(host.minimap.sync_overlay.isVisible())
+        self.assertFalse(host.sync_banner.isVisible(), "C3.1: баннер скрыт при выходе из режима")
         self.assertNotIn("Точек синхронизации", host.status_info_lbl.text())
 
     def test_minimap_change_forwards_to_transport(self):
@@ -328,8 +337,10 @@ class SyncI18nTests(unittest.TestCase):
             "мини-карта подключена к MainWindow",
         )
         mix_src = inspect.getsource(MainWindow._update_mix_summary)
-        self.assertIn("sync_mode_hint", mix_src)
+        # C3.1: подсказка переехала в крупный баннер, в статус-баре — только счётчик
         self.assertIn("sync_points_count", mix_src)
+        self.assertNotIn("sync_mode_hint", mix_src)
+        self.assertIn("sync_mode_hint", inspect.getsource(MainWindow._sync_sync_banner))
         self.assertIn(
             "set_sync_editing_enabled",
             inspect.getsource(MainWindow._set_sync_edit_mode),
